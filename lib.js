@@ -87,10 +87,16 @@ function tally(rows) {
   return t;
 }
 
+/* The challenge clock: closed once `now` (ms) has reached the closing time (an ISO string).  A closing time that cannot be read
+   counts as OPEN, so a typo can never lock people out by accident. */
+function xmasIsClosed(now, closeAt) { const t = Date.parse(closeAt); return Number.isFinite(t) && now >= t; }
+/* Average of a player's per-board percentages (boards nobody else played yet are left out). */
+function avgPct(rows) { const p = rows.filter((r) => r.pct !== null && r.pct !== undefined).map((r) => r.pct); return p.length ? Math.round((p.reduce((a, b) => a + b, 0) / p.length) * 10) / 10 : null; }
+
 const USER_RE = /^[A-Za-z0-9]{1,20}$/;
 function cleanUser(name) {
   const s = String(name == null ? '' : name).trim();
   return USER_RE.test(s) ? { name: s, key: s.toLowerCase() } : null;
 }
 
-module.exports = { SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser };
+module.exports = { SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct };

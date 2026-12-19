@@ -32,7 +32,7 @@ ok('usernames: letters and numbers only, 1–20 long');
 // ---------- the web calls, against a real database ----------
 (async () => {
   if (!process.env.DATABASE_URL) { console.log('\nDATABASE_URL not set — skipped the database part.'); return; }
-  process.env.ADMIN_KEY = 'testkey';
+  process.env.ADMIN_KEY = 'testkey'; process.env.XMAS_CLOSE = '2099-01-01T00:00:00-05:00';
   const { Pool } = require('pg');
   const admin = new Pool({ connectionString: process.env.DATABASE_URL });
   await admin.query('DROP SCHEMA IF EXISTS bq_test CASCADE'); await admin.query('CREATE SCHEMA bq_test');
@@ -141,6 +141,30 @@ ok('usernames: letters and numbers only, 1–20 long');
     assert.strictEqual((await call('POST', '/api/admin/xmas/reset')).status, 401);
     assert.strictEqual((await call('POST', '/api/admin/xmas/reset', null, { 'X-Admin-Key': 'testkey' })).body.boardsDeleted, 8);
     assert.strictEqual((await xnext('Xa')).body.board.number, 1); ok('challenge: the teacher can wipe it and start over');
+    // ---------- the challenge closes by itself ----------
+    const HK = { 'X-Admin-Key': 'testkey' };
+    assert.strictEqual((await call('GET', '/api/xmas/status')).body.closed, false);
+    for (const [u, tr] of [['Ya', 8], ['Yb', 9]]) for (let i = 1; i <= 8; i++) { const g = await xnext(u); await xres(u, g.body.board.id, '2H', tr); }
+    for (let i = 1; i <= 2; i++) { const g = await xnext('Yc'); await xres('Yc', g.body.board.id, '2H', 10); }
+    assert.strictEqual((await call('GET', '/api/leaderboard?game=xmas')).status, 400);                                  // still open: a name is required
+    assert.strictEqual((await call('POST', '/api/admin/xmas/close', { close: 'not a date' }, HK)).status, 400);
+    await call('POST', '/api/admin/xmas/close', { close: '2020-01-01T00:01:00-05:00' }, HK);
+    const stt = await call('GET', '/api/xmas/status'); assert.strictEqual(stt.body.closed, true);
+    assert.strictEqual((await xnext('Yc')).body.closed, true);
+    const g3 = await pool.query(`SELECT b.id FROM boards b WHERE b.game = 'xmas' AND b.number = 3`);
+    assert.strictEqual((await xres('Yc', g3.rows[0].id, '2H', 8)).status, 403);
+    const fin = await call('GET', '/api/leaderboard?game=xmas');
+    assert.strictEqual(fin.status, 200); assert.strictEqual(fin.body.closed, true);
+    assert.deepStrictEqual(fin.body.players.map((p) => [p.user, p.avgPct, p.mp, p.top]), [['Yb', 100, 8, 8], ['Ya', 0, 0, 8]]);       // Yc did not finish: not listed
+    assert.strictEqual(fin.body.boardList.length, 8);
+    const pubBoard = await call('GET', `/api/board/${fin.body.boardList[0].id}`);
+    assert.strictEqual(pubBoard.status, 200); assert.strictEqual(pubBoard.body.results.length, 2); assert.ok(pubBoard.body.board.hands.N.length === 13);
+    ok('challenge closes: no more play, final standings (avg %, matchpoints) and every board are public');
+    const nw = await call('POST', '/api/admin/xmas/new', { close: '2099-02-01T00:00:00-05:00' }, HK);
+    assert.strictEqual(nw.body.season, 2); assert.strictEqual((await call('GET', '/api/xmas/status')).body.closed, false);
+    assert.strictEqual((await call('GET', '/api/leaderboard?game=xmas&season=1')).body.players.length, 2); ok('a new challenge starts fresh; the old one stays readable');
+    await call('POST', '/api/admin/xmas/close', { close: '2099-01-01T00:00:00-05:00' }, HK);
+
     // ---------- merging names ----------
     await call('POST', '/api/progress', { id: 'pidMaxOne', name: 'Max y', avatar: '🦉', results: { opening: { best: { grade: 'A' } } } });
     await call('POST', '/api/progress', { id: 'pidMaxTwo', name: 'max', avatar: '🐼', results: {} });
