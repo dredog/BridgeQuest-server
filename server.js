@@ -363,6 +363,10 @@ function createApp(pool, state = { problem: null }) {
     } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
     res.json(out);
   });
+  // forget all name merges: old spellings stop redirecting.  Nothing is deleted — every result stays under the name it was merged into.
+  app.post('/api/admin/aliases/clear', admin, async (req, res) => {
+    res.json({ cleared: (await q(`DELETE FROM aliases`)).rowCount });
+  });
   // start the NEXT challenge: a fresh set of 8 boards (dealt when the first player asks) that closes at the given time.
   // The old challenge's boards and results are kept: GET /api/leaderboard?game=xmas&season=1
   app.post('/api/admin/xmas/new', admin, async (req, res) => {
