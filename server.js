@@ -47,6 +47,8 @@ function createApp(pool, state = { problem: null }) {
       detail jsonb,
       PRIMARY KEY (board_id, user_key))`);
     await q(`CREATE INDEX IF NOT EXISTS plays_user ON plays (user_key)`);
+    // name merges: everything typed as one of these names is treated as the target name (set with /api/admin/merge)
+    await q(`CREATE TABLE IF NOT EXISTS aliases (key text PRIMARY KEY, name text NOT NULL)`);
     // lesson progress: one row per player profile (the app's own player id), holding that player's lesson results
     await q(`CREATE TABLE IF NOT EXISTS progress (
       player_id text PRIMARY KEY,
@@ -60,6 +62,13 @@ function createApp(pool, state = { problem: null }) {
     if (req.query.game === 'xmas') return XMAS_SEASON;
     const s = parseInt(req.query.season, 10);
     return Number.isInteger(s) && s > 0 ? s : currentSeason();
+  }
+  const aliasKey = (n) => String(n == null ? '' : n).toLowerCase().replace(/[^a-z0-9]/g, '');
+  // a username as typed -> the player it really is (after any merges)
+  async function resolveUser(raw) {
+    const u = L.cleanUser(raw); if (!u) return null;
+    const a = (await q(`SELECT name FROM aliases WHERE key = $1`, [aliasKey(u.name)])).rows[0];
+    return a ? { name: a.name, key: a.name.toLowerCase() } : u;
   }
   const gameOf = (v) => (GAMES.includes(v) ? v : 'mini');
   // the board this player has not been given yet that has the fewest finished results (oldest first on a tie)
@@ -144,7 +153,7 @@ function createApp(pool, state = { problem: null }) {
      2. Otherwise the board they haven't played that has the FEWEST results so far — so every deal collects plays.
      3. If they have played everything, a brand-new random deal is made (and later players will be sent to it). */
   app.post('/api/next', async (req, res) => {
-    const u = L.cleanUser(req.body && req.body.user); if (!u) return bad(res, NAME_HELP);
+    const u = await resolveUser(req.body && req.body.user); if (!u) return bad(res, NAME_HELP);
     const game = gameOf(req.body.game);
     if (game === 'xmas') return xmasNext(u, res);
     const season = await currentSeason();
@@ -207,7 +216,7 @@ function createApp(pool, state = { problem: null }) {
   /* Save a finished board.  The first result a player sends for a board is the one that counts. */
   app.post('/api/result', async (req, res) => {
     const body = req.body || {};
-    const u = L.cleanUser(body.user); if (!u) return bad(res, NAME_HELP);
+    const u = await resolveUser(body.user); if (!u) return bad(res, NAME_HELP);
     const boardId = parseInt(body.boardId, 10), tricks = parseInt(body.tricks, 10), c = L.parseContract(body.contract);
     if (!Number.isInteger(boardId)) return bad(res, 'boardId is missing.');
     if (!c) return bad(res, 'contract must look like 3N, 4S, 2C…');
@@ -229,7 +238,7 @@ function createApp(pool, state = { problem: null }) {
 
   /* Everyone's results on one board — only once you have played it yourself. */
   app.get('/api/board/:id', async (req, res) => {
-    const u = L.cleanUser(req.query.user); if (!u) return bad(res, NAME_HELP);
+    const u = await resolveUser(req.query.user); if (!u) return bad(res, NAME_HELP);
     const view = await boardView(parseInt(req.params.id, 10) || 0, u.key);
     if (!view) return bad(res, 'That board does not exist.', 404);
     if (view.board.game === 'xmas' && (await xmasFinished(u.key)) < XMAS_BOARDS) return bad(res, 'Finish all 8 boards of the challenge to see the results.', 403);
@@ -240,7 +249,7 @@ function createApp(pool, state = { problem: null }) {
   /* A player's own page: every board they have played, with today's matchpoints, plus the running tally.
      Matchpoints are worked out fresh each time, so they move as more people play the same boards. */
   app.get('/api/player/:user', async (req, res) => {
-    const u = L.cleanUser(req.params.user); if (!u) return bad(res, NAME_HELP);
+    const u = await resolveUser(req.params.user); if (!u) return bad(res, NAME_HELP);
     res.json(await playerView(u, gameOf(req.query.game), await seasonOf(req)));
   });
 
@@ -248,7 +257,7 @@ function createApp(pool, state = { problem: null }) {
   app.get('/api/leaderboard', async (req, res) => {
     const game = gameOf(req.query.game), season = await seasonOf(req);
     if (game === 'xmas') {                           // only people who have finished the challenge may look
-      const u = L.cleanUser(req.query.user); if (!u) return bad(res, NAME_HELP);
+      const u = await resolveUser(req.query.user); if (!u) return bad(res, NAME_HELP);
       const played = await xmasFinished(u.key);
       if (played < XMAS_BOARDS) return bad(res, 'Finish all 8 boards of the challenge to see the leaderboard.', 403);
     }
@@ -264,6 +273,8 @@ function createApp(pool, state = { problem: null }) {
      The app sends a player's whole lesson record each time they finish a lesson; the newest copy replaces the old one. */
   app.post('/api/progress', async (req, res) => {
     const b = req.body || {};
+    const al = b.name ? (await q(`SELECT name FROM aliases WHERE key = $1`, [aliasKey(b.name)])).rows[0] : null;
+    if (al) b.name = al.name;
     const id = String(b.id || ''), name = String(b.name || '').trim().slice(0, 40), avatar = String(b.avatar || '').slice(0, 16);
     if (!/^[A-Za-z0-9_-]{4,40}$/.test(id)) return bad(res, 'id is missing or not valid.');
     if (!name) return bad(res, 'name is missing.');
@@ -292,6 +303,30 @@ function createApp(pool, state = { problem: null }) {
   app.post('/api/admin/xmas/reset', admin, async (req, res) => {
     const r = await q(`DELETE FROM boards WHERE game = 'xmas'`);
     res.json({ boardsDeleted: r.rowCount });
+  });
+  /* Combine several names into one player, in the duplicate/challenge results AND the lesson list.
+       POST /api/admin/merge  { "from": ["max", "Max y"], "to": "MaxAsbury" }
+     Boards they both played keep the TARGET's result.  The old names also become aliases, so a phone that still types the old name
+     lands on the new one. */
+  app.post('/api/admin/merge', admin, async (req, res) => {
+    const b = req.body || {}, to = L.cleanUser(b.to);
+    if (!to) return bad(res, 'to must be 1-20 letters and numbers.');
+    const from = [...new Set((Array.isArray(b.from) ? b.from : []).map(aliasKey).filter((k) => k && k !== aliasKey(to.name)))];
+    if (!from.length) return bad(res, 'from must list at least one other name.');
+    const client = await pool.connect(); const out = { to: to.name, moved: 0, droppedDuplicates: 0, progressRenamed: 0 };
+    try {
+      await client.query('BEGIN');
+      await client.query(`INSERT INTO aliases (key, name) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name`, [aliasKey(to.name), to.name]);
+      for (const k of from) await client.query(`INSERT INTO aliases (key, name) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name`, [k, to.name]);
+      // anything that was an alias for one of the old names now points at the new name
+      await client.query(`UPDATE aliases SET name = $1 WHERE key = ANY($2) OR name = ANY($3)`, [to.name, from, from]);
+      out.droppedDuplicates = (await client.query(`DELETE FROM plays p WHERE p.user_key = ANY($1) AND EXISTS (SELECT 1 FROM plays t WHERE t.board_id = p.board_id AND t.user_key = $2)`, [from, to.key])).rowCount;
+      out.moved = (await client.query(`UPDATE plays SET user_key = $1, username = $2 WHERE user_key = ANY($3)`, [to.key, to.name, from])).rowCount;
+      await client.query(`UPDATE plays SET username = $1 WHERE user_key = $2`, [to.name, to.key]);
+      out.progressRenamed = (await client.query(`UPDATE progress SET name = $1 WHERE regexp_replace(lower(name), '[^a-z0-9]', '', 'g') = ANY($2)`, [to.name, [...from, aliasKey(to.name)]])).rowCount;
+      await client.query('COMMIT');
+    } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
+    res.json(out);
   });
   // remove one player from the lesson-progress list (for test entries); the id comes from GET /api/progress
   app.post('/api/admin/progress/delete', admin, async (req, res) => {

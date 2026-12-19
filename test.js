@@ -141,6 +141,19 @@ ok('usernames: letters and numbers only, 1–20 long');
     assert.strictEqual((await call('POST', '/api/admin/xmas/reset')).status, 401);
     assert.strictEqual((await call('POST', '/api/admin/xmas/reset', null, { 'X-Admin-Key': 'testkey' })).body.boardsDeleted, 8);
     assert.strictEqual((await xnext('Xa')).body.board.number, 1); ok('challenge: the teacher can wipe it and start over');
+    // ---------- merging names ----------
+    await call('POST', '/api/progress', { id: 'pidMaxOne', name: 'Max y', avatar: '🦉', results: { opening: { best: { grade: 'A' } } } });
+    await call('POST', '/api/progress', { id: 'pidMaxTwo', name: 'max', avatar: '🐼', results: {} });
+    const mk = await next('mxa'); await result('mxa', mk.body.board.id, '2H', 8);
+    await next('MXB'); await result('MXB', mk.body.board.id, '2H', 9);
+    assert.strictEqual((await call('POST', '/api/admin/merge', { from: ['mxa'], to: 'MaxAsbury' })).status, 401);
+    const mg = await call('POST', '/api/admin/merge', { from: ['mxa', 'Max y', 'max'], to: 'MaxAsbury' }, { 'X-Admin-Key': 'testkey' });
+    assert.strictEqual(mg.status, 200); assert.strictEqual(mg.body.moved, 1); assert.strictEqual(mg.body.progressRenamed, 2);
+    const lb2 = await call('GET', '/api/leaderboard'); assert.ok(lb2.body.players.some((p) => p.user === 'MaxAsbury') && !lb2.body.players.some((p) => p.user === 'mxa'));
+    assert.strictEqual((await call('GET', '/api/player/mxa')).body.user, 'MaxAsbury');                                    // the old name now means the new player
+    const pr = await call('GET', '/api/progress'); assert.strictEqual(pr.body.players.filter((p) => p.name === 'MaxAsbury').length, 2);
+    await call('POST', '/api/progress', { id: 'pidMaxOne', name: 'Max y', avatar: '🦉', results: { opening: { best: { grade: 'A' } } } });
+    assert.strictEqual((await call('GET', '/api/progress')).body.players.filter((p) => p.name === 'MaxAsbury').length, 2); ok('merging names: results and lesson profiles move to the new name, old spellings keep pointing at it');
     const opt = await call('OPTIONS', '/api/next'); assert.strictEqual(opt.status, 204); assert.strictEqual(opt.headers.get('access-control-allow-origin'), '*'); ok('the app on another website is allowed to call the server');
     console.log(`\nAll ${n} checks passed.`);
   } finally {
