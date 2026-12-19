@@ -160,6 +160,10 @@ ok('usernames: letters and numbers only, 1–20 long');
     const pubBoard = await call('GET', `/api/board/${fin.body.boardList[0].id}`);
     assert.strictEqual(pubBoard.status, 200); assert.strictEqual(pubBoard.body.results.length, 2); assert.ok(pubBoard.body.board.hands.N.length === 13);
     ok('challenge closes: no more play, final standings (avg %, matchpoints) and every board are public');
+    const en = await call('GET', '/api/xmas/entrants');
+    assert.strictEqual(en.status, 200); assert.strictEqual(en.body.total, 4);                                          // Xa, Ya, Yb, Yc entered this season (Xb/Xc were wiped by the reset)
+    assert.deepStrictEqual(en.body.entrants.filter((e) => e.finished === 8).map((e) => e.user).sort(), ['Ya', 'Yb']); assert.strictEqual(en.body.completed, 2);
+    assert.ok(en.body.entrants.every((e) => !('score' in e) && !('tricks' in e))); ok('entrants list: names and boards finished, no scores');
     const nw = await call('POST', '/api/admin/xmas/new', { close: '2099-02-01T00:00:00-05:00' }, HK);
     assert.strictEqual(nw.body.season, 2); assert.strictEqual((await call('GET', '/api/xmas/status')).body.closed, false);
     assert.strictEqual((await call('GET', '/api/leaderboard?game=xmas&season=1')).body.players.length, 2); ok('a new challenge starts fresh; the old one stays readable');

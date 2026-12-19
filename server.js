@@ -287,6 +287,18 @@ function createApp(pool, state = { problem: null }) {
     res.json(out);
   });
 
+  /* Who has entered the challenge: every player who has been handed a board, with how many boards they have finished.
+     Names and counts only — no scores — so it is safe to show to everyone. */
+  app.get('/api/xmas/entrants', async (req, res) => {
+    const season = await seasonOf({ query: Object.assign({}, req.query, { game: 'xmas' }) });
+    const rows = (await q(`SELECT p.user_key, max(p.username) AS username, count(p.finished_at) AS finished, min(p.started_at) AS first_at,
+        max(COALESCE(p.finished_at, p.started_at)) AS last_at
+      FROM plays p JOIN boards b ON b.id = p.board_id WHERE b.game = 'xmas' AND b.season = $1
+      GROUP BY p.user_key ORDER BY count(p.finished_at) DESC, max(COALESCE(p.finished_at, p.started_at)) DESC`, [season])).rows;
+    const entrants = rows.map((r) => ({ user: r.username, finished: +r.finished, startedAt: r.first_at, lastActive: r.last_at }));
+    res.json({ season, total: entrants.length, completed: entrants.filter((e) => e.finished >= XMAS_BOARDS).length, boards: XMAS_BOARDS, closed: await xmasClosed(), entrants });
+  });
+
   /* The challenge clock: open or closed, when it closes, and which round this is. */
   app.get('/api/xmas/status', async (req, res) => {
     res.json({ closed: await xmasClosed(), closesAt: await xmasCloseAt(), season: await xmasSeason(), boards: XMAS_BOARDS, now: new Date().toISOString() });
