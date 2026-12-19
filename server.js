@@ -9,7 +9,11 @@ const L = require('./lib');
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
-const GAMES = ['mini', 'bridge'];              // 'bridge' is reserved for the full game later
+const GAMES = ['mini', 'bridge', 'xmas'];      // 'bridge' is reserved for the full game later
+// 'xmas' = the pre-Christmas challenge: one fixed set of 8 random boards, the same for every player, always in order.
+// Nobody sees any results (not even their own) until they have finished all 8.  It keeps its own season (1) so the
+// teacher's /api/admin/reset for the ordinary duplicate game never touches it.
+const XMAS_BOARDS = 8, XMAS_SEASON = 1;
 
 // state.problem is a plain-English reason the database is not usable yet (null once it is)
 function createApp(pool, state = { problem: null }) {
@@ -53,6 +57,7 @@ function createApp(pool, state = { problem: null }) {
   }
   const currentSeason = async () => +(await q(`SELECT value FROM meta WHERE key = 'season'`)).rows[0].value;
   async function seasonOf(req) {
+    if (req.query.game === 'xmas') return XMAS_SEASON;
     const s = parseInt(req.query.season, 10);
     return Number.isInteger(s) && s > 0 ? s : currentSeason();
   }
@@ -78,7 +83,10 @@ function createApp(pool, state = { problem: null }) {
   /* everyone's finished results on a set of boards, with matchpoints worked out board by board */
   async function scored(where, params) {
     const rows = (await q(`SELECT p.board_id, p.user_key, p.username, p.contract, p.tricks, p.score, p.finished_at, b.number, b.game, b.season
-      FROM plays p JOIN boards b ON b.id = p.board_id WHERE p.finished_at IS NOT NULL AND ${where} ORDER BY p.finished_at`, params)).rows;
+      FROM plays p JOIN boards b ON b.id = p.board_id WHERE p.finished_at IS NOT NULL AND ${where}
+      AND (b.game <> 'xmas' OR p.user_key IN (SELECT x.user_key FROM plays x JOIN boards xb ON xb.id = x.board_id
+        WHERE xb.game = 'xmas' AND xb.season = b.season AND x.finished_at IS NOT NULL GROUP BY x.user_key HAVING count(*) >= ${XMAS_BOARDS}))
+      ORDER BY p.finished_at`, params)).rows;
     const byBoard = new Map();
     for (const r of rows) { if (!byBoard.has(r.board_id)) byBoard.set(r.board_id, []); byBoard.get(r.board_id).push(r); }
     const out = [];
@@ -93,11 +101,18 @@ function createApp(pool, state = { problem: null }) {
     const mine = rs.find((r) => r.user_key === me);
     return { board: boardOut(b, rs.length), results: rs.map((r) => resultOut(r, me)), you: mine ? resultOut(mine, me) : null };
   }
+  const xmasFinished = async (key) => +(await q(`SELECT count(*) AS n FROM plays p JOIN boards b ON b.id = p.board_id
+    WHERE b.game = 'xmas' AND b.season = $1 AND p.user_key = $2 AND p.finished_at IS NOT NULL`, [XMAS_SEASON, key])).rows[0].n;
   async function playerView(u, game, season) {
+    if (game === 'xmas') {
+      const played = await xmasFinished(u.key);
+      if (played < XMAS_BOARDS) return { user: u.name, game, season, complete: false, played, total: XMAS_BOARDS, summary: null, boards: [] };
+    }
     const mine = await scored(`b.game = $1 AND b.season = $2 AND p.board_id IN (SELECT board_id FROM plays WHERE user_key = $3 AND finished_at IS NOT NULL)`, [game, season, u.key]);
     const rows = mine.filter((r) => r.user_key === u.key).sort((x, y) => new Date(y.finished_at) - new Date(x.finished_at));
     return {
       user: rows.length ? rows[0].username : u.name, game, season, summary: L.tally(rows),
+      ...(game === 'xmas' ? { complete: true, played: XMAS_BOARDS, total: XMAS_BOARDS } : {}),
       boards: rows.map((r) => ({ id: r.board_id, number: r.number, contract: r.contract, tricks: r.tricks, score: r.score, players: r.players, mp: r.mp, top: r.top, pct: r.pct, rank: r.rank, playedAt: r.finished_at })),
     };
   }
@@ -130,7 +145,9 @@ function createApp(pool, state = { problem: null }) {
      3. If they have played everything, a brand-new random deal is made (and later players will be sent to it). */
   app.post('/api/next', async (req, res) => {
     const u = L.cleanUser(req.body && req.body.user); if (!u) return bad(res, NAME_HELP);
-    const game = gameOf(req.body.game), season = await currentSeason();
+    const game = gameOf(req.body.game);
+    if (game === 'xmas') return xmasNext(u, res);
+    const season = await currentSeason();
     const count = async (id) => +(await q(`SELECT count(*) AS n FROM plays WHERE board_id = $1 AND finished_at IS NOT NULL`, [id])).rows[0].n;
     let b = (await q(`SELECT b.* FROM boards b JOIN plays p ON p.board_id = b.id
       WHERE b.game = $1 AND b.season = $2 AND p.user_key = $3 AND p.finished_at IS NULL ORDER BY p.started_at LIMIT 1`, [game, season, u.key])).rows[0];
@@ -161,6 +178,32 @@ function createApp(pool, state = { problem: null }) {
     res.json({ board: boardOut(b, await count(b.id)), resumed, created });
   });
 
+  /* Pre-Christmas challenge: make the 8 boards (once, ever), then hand each player the next one in order. */
+  async function xmasNext(u, res) {
+    const have = async () => +(await q(`SELECT count(*) AS n FROM boards WHERE game = 'xmas' AND season = $1`, [XMAS_SEASON])).rows[0].n;
+    if ((await have()) < XMAS_BOARDS) {
+      const client = await pool.connect();                 // one at a time, so two first players don't both deal the set
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock(7413)');
+        const n = +(await client.query(`SELECT count(*) AS n FROM boards WHERE game = 'xmas' AND season = $1`, [XMAS_SEASON])).rows[0].n;
+        for (let i = n + 1; i <= XMAS_BOARDS; i++) {
+          await client.query(`INSERT INTO boards (game, season, number, hands, source, created_by) VALUES ('xmas', $1, $2, $3, 'random', $4)`,
+            [XMAS_SEASON, i, JSON.stringify(L.dealBestSouth()), u.name]);
+        }
+        await client.query('COMMIT');
+      } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
+    }
+    const played = await xmasFinished(u.key);
+    if (played >= XMAS_BOARDS) return res.json({ done: true, played, total: XMAS_BOARDS });
+    // the lowest-numbered board this player has not finished (one they started and left comes back the same way)
+    const b = (await q(`SELECT b.* FROM boards b WHERE b.game = 'xmas' AND b.season = $1
+      AND NOT EXISTS (SELECT 1 FROM plays p WHERE p.board_id = b.id AND p.user_key = $2 AND p.finished_at IS NOT NULL)
+      ORDER BY b.number ASC LIMIT 1`, [XMAS_SEASON, u.key])).rows[0];
+    await q(`INSERT INTO plays (board_id, user_key, username) VALUES ($1, $2, $3) ON CONFLICT (board_id, user_key) DO NOTHING`, [b.id, u.key, u.name]);
+    res.json({ board: boardOut(b, null), played, total: XMAS_BOARDS, resumed: false });
+  }
+
   /* Save a finished board.  The first result a player sends for a board is the one that counts. */
   app.post('/api/result', async (req, res) => {
     const body = req.body || {};
@@ -169,15 +212,19 @@ function createApp(pool, state = { problem: null }) {
     if (!Number.isInteger(boardId)) return bad(res, 'boardId is missing.');
     if (!c) return bad(res, 'contract must look like 3N, 4S, 2C…');
     if (!Number.isInteger(tricks) || tricks < 0 || tricks > 13) return bad(res, 'tricks must be a number from 0 to 13.');
-    const b = (await q(`SELECT id FROM boards WHERE id = $1`, [boardId])).rows[0];
+    const b = (await q(`SELECT id, game FROM boards WHERE id = $1`, [boardId])).rows[0];
     if (!b) return bad(res, 'That board does not exist.', 404);
     const score = L.miniScore(c, tricks), contract = body.contract, detail = body.detail == null ? null : JSON.stringify(body.detail);
     await q(`INSERT INTO plays (board_id, user_key, username) VALUES ($1, $2, $3) ON CONFLICT (board_id, user_key) DO NOTHING`, [boardId, u.key, u.name]);
     const done = await q(`UPDATE plays SET finished_at = now(), contract = $3, tricks = $4, score = $5, detail = $6, username = $7
       WHERE board_id = $1 AND user_key = $2 AND finished_at IS NULL`, [boardId, u.key, contract, tricks, score, detail, u.name]);
+    if (b.game === 'xmas') {                          // the challenge shows nothing until all 8 are finished
+      const played = await xmasFinished(u.key);
+      if (played < XMAS_BOARDS) return res.json({ saved: done.rowCount === 1, game: 'xmas', complete: false, played, total: XMAS_BOARDS });
+    }
     const view = await boardView(boardId, u.key);
     const season = view.board.season, game = view.board.game;
-    res.json(Object.assign({ saved: done.rowCount === 1, summary: (await playerView(u, game, season)).summary }, view));
+    res.json(Object.assign({ saved: done.rowCount === 1, summary: (await playerView(u, game, season)).summary, ...(game === 'xmas' ? { complete: true, played: XMAS_BOARDS, total: XMAS_BOARDS } : {}) }, view));
   });
 
   /* Everyone's results on one board — only once you have played it yourself. */
@@ -185,6 +232,7 @@ function createApp(pool, state = { problem: null }) {
     const u = L.cleanUser(req.query.user); if (!u) return bad(res, NAME_HELP);
     const view = await boardView(parseInt(req.params.id, 10) || 0, u.key);
     if (!view) return bad(res, 'That board does not exist.', 404);
+    if (view.board.game === 'xmas' && (await xmasFinished(u.key)) < XMAS_BOARDS) return bad(res, 'Finish all 8 boards of the challenge to see the results.', 403);
     if (!view.you) return bad(res, 'Play this board first — then you can see how everyone else did.', 403);
     res.json(view);
   });
@@ -199,6 +247,11 @@ function createApp(pool, state = { problem: null }) {
   /* Everyone, ranked by matchpoint percentage. */
   app.get('/api/leaderboard', async (req, res) => {
     const game = gameOf(req.query.game), season = await seasonOf(req);
+    if (game === 'xmas') {                           // only people who have finished the challenge may look
+      const u = L.cleanUser(req.query.user); if (!u) return bad(res, NAME_HELP);
+      const played = await xmasFinished(u.key);
+      if (played < XMAS_BOARDS) return bad(res, 'Finish all 8 boards of the challenge to see the leaderboard.', 403);
+    }
     const rows = await scored(`b.game = $1 AND b.season = $2`, [game, season]);
     const by = new Map();
     for (const r of rows) { if (!by.has(r.user_key)) by.set(r.user_key, { user: r.username, rows: [] }); const e = by.get(r.user_key); e.rows.push(r); e.user = r.username; }
@@ -233,6 +286,12 @@ function createApp(pool, state = { problem: null }) {
     const season = (await currentSeason()) + 1;
     await q(`UPDATE meta SET value = $1 WHERE key = 'season'`, [String(season)]);
     res.json({ season });
+  });
+  // wipe the pre-Christmas challenge (its boards and every result) so the next player to ask gets 8 fresh boards.
+  // Use it after you have tested the challenge yourself, before you tell families about it.
+  app.post('/api/admin/xmas/reset', admin, async (req, res) => {
+    const r = await q(`DELETE FROM boards WHERE game = 'xmas'`);
+    res.json({ boardsDeleted: r.rowCount });
   });
   // remove one player from the lesson-progress list (for test entries); the id comes from GET /api/progress
   app.post('/api/admin/progress/delete', admin, async (req, res) => {

@@ -107,6 +107,40 @@ ok('usernames: letters and numbers only, 1–20 long');
     assert.ok(ask.every((x) => x.status === 200));
     assert.strictEqual(new Set(ask.map((x) => x.body.board.id)).size, 1); assert.strictEqual(ask.filter((x) => x.body.created).length, 1);
     ok('several players running out of boards at the same instant all get the SAME new deal');
+    // ---------- pre-Christmas challenge ('xmas'): 8 fixed boards, nothing shown until all 8 are finished ----------
+    const xnext = (user) => call('POST', '/api/next', { user, game: 'xmas' });
+    const xres = (user, id, contract, tricks) => call('POST', '/api/result', { user, boardId: id, contract, tricks });
+    const xa = await xnext('Xa'); assert.strictEqual(xa.status, 200); assert.strictEqual(xa.body.board.number, 1); assert.strictEqual(xa.body.total, 8);
+    assert.strictEqual(+(await pool.query(`SELECT count(*) AS n FROM boards WHERE game = 'xmas'`)).rows[0].n, 8);
+    const xhands = {}; xhands[1] = xa.body.board.hands;
+    assert.strictEqual((await xnext('xa')).body.board.id, xa.body.board.id); ok('challenge: the 8 boards are dealt at once, and a player is handed board 1 first (asking again resumes it)');
+    const xb0 = await xnext('Xb'); assert.deepStrictEqual(xb0.body.board.hands, xhands[1]); ok('challenge: another player gets the very same hands');
+    const ids = [];
+    for (let i = 1; i <= 8; i++) {
+      const g = await xnext('Xa'); assert.strictEqual(g.body.board.number, i); ids.push(g.body.board.id);
+      const r8 = await xres('Xa', g.body.board.id, '2H', 8);
+      if (i < 8) {
+        assert.strictEqual(r8.body.complete, false); assert.strictEqual(r8.body.played, i); assert.ok(!r8.body.results && !r8.body.you, 'no results leaked');
+        assert.strictEqual((await call('GET', `/api/board/${g.body.board.id}?user=Xa&game=xmas`)).status, 403);
+        const pv = await call('GET', '/api/player/Xa?game=xmas'); assert.strictEqual(pv.body.complete, false); assert.strictEqual(pv.body.played, i); assert.deepStrictEqual(pv.body.boards, []);
+        assert.strictEqual((await call('GET', '/api/leaderboard?game=xmas&user=Xa')).status, 403);
+      } else { assert.strictEqual(r8.body.complete, true); assert.strictEqual(r8.body.you.score, 110); }
+    }
+    ok('challenge: no results, board views or leaderboard until the 8th board is finished');
+    assert.strictEqual((await xnext('Xa')).body.done, true); ok('challenge: after 8 boards the player is told they are done');
+    // Xb plays all 8 with better scores; Xc plays only 3 and must not count
+    for (let i = 0; i < 3; i++) { const g = await xnext('Xc'); await xres('Xc', g.body.board.id, '1N', 7); }
+    for (let i = 1; i <= 8; i++) { const g = await xnext('Xb'); await xres('Xb', g.body.board.id, '2H', 9); }
+    let xp = await call('GET', '/api/player/Xa?game=xmas');
+    assert.strictEqual(xp.body.complete, true); assert.strictEqual(xp.body.boards.length, 8); assert.strictEqual(xp.body.summary.pct, 0); assert.ok(xp.body.boards.every((b) => b.players === 2));
+    const xl = await call('GET', '/api/leaderboard?game=xmas&user=Xa');
+    assert.deepStrictEqual(xl.body.players.map((p) => [p.user, p.pct, p.boards]), [['Xb', 100, 8], ['Xa', 0, 8]]); ok('challenge: matchpoints compare only players who finished all 8 (a half-finished player does not count)');
+    assert.strictEqual((await call('GET', `/api/board/${ids[0]}?user=Xa&game=xmas`)).status, 200);
+    assert.strictEqual((await call('GET', '/api/leaderboard?game=xmas&user=Xc')).status, 403);
+    assert.strictEqual((await call('GET', '/api/leaderboard')).body.players.every((p) => !/^X[abc]$/.test(p.user)), true); ok('challenge: finishers can look at results; the ordinary duplicate leaderboard is untouched');
+    assert.strictEqual((await call('POST', '/api/admin/xmas/reset')).status, 401);
+    assert.strictEqual((await call('POST', '/api/admin/xmas/reset', null, { 'X-Admin-Key': 'testkey' })).body.boardsDeleted, 8);
+    assert.strictEqual((await xnext('Xa')).body.board.number, 1); ok('challenge: the teacher can wipe it and start over');
     const opt = await call('OPTIONS', '/api/next'); assert.strictEqual(opt.status, 204); assert.strictEqual(opt.headers.get('access-control-allow-origin'), '*'); ok('the app on another website is allowed to call the server');
     console.log(`\nAll ${n} checks passed.`);
   } finally {
