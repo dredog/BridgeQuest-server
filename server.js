@@ -358,6 +358,32 @@ function createApp(pool, state = { problem: null }) {
     res.json({ season, total: entrants.length, completed: entrants.filter((e) => e.finished >= XMAS_BOARDS).length, boards: XMAS_BOARDS, closed: await xmasClosed(), entrants });
   });
 
+  /* Duplicate MiniBridge results for everyone, filterable by date.  A board's percentage is always worked out against everyone who
+     played that board (whenever they played it); the date filter only picks which of a player's results to show and average. */
+  async function miniRows(req) {
+    const now = Date.now(), today = L.etDay(now), range = ['today', 'week', 'month', 'months', 'all'].includes(req.query.range) ? req.query.range : 'all';
+    const [from, to] = L.rangeBounds(range, req.query.n, today);
+    const all = await scored(`b.game = 'mini'`, []);
+    const rows = all.map((r) => Object.assign({}, r, { day: L.etDay(new Date(r.finished_at).getTime()) })).filter((r) => r.day >= from && r.day <= to);
+    return { range, from, to, rows };
+  }
+  const dayAvgs = (rows) => { const m = new Map(); for (const r of rows) if (r.pct !== null && r.pct !== undefined) { if (!m.has(r.day)) m.set(r.day, []); m.get(r.day).push(r.pct); } return [...m.entries()].sort((a, b) => a[0] - b[0]).map(([day, p]) => ({ day, pct: L.mean(p), boards: p.length })); };
+  app.get('/api/mini/leaders', async (req, res) => {
+    const r = await miniRows(req), by = new Map();
+    for (const x of r.rows) { if (!by.has(x.user_key)) by.set(x.user_key, { user: x.username, rows: [] }); const e = by.get(x.user_key); e.user = x.username; e.rows.push(x); }
+    const players = [...by.values()].map((e) => { const t = L.tally(e.rows); return { user: e.user, boards: e.rows.length, compared: t.compared, avgPct: L.avgPct(e.rows), mp: t.mp, top: t.top, lastDay: Math.max(...e.rows.map((x) => x.day)) }; })
+      .sort((a, b) => (b.avgPct === null ? -1 : b.avgPct) - (a.avgPct === null ? -1 : a.avgPct) || b.boards - a.boards || a.user.localeCompare(b.user));
+    res.json({ range: r.range, from: r.from, to: r.to, boards: new Set(r.rows.map((x) => x.board_id)).size, players });
+  });
+  app.get('/api/mini/player/:user', async (req, res) => {
+    const u = await resolveUser(req.params.user); if (!u) return bad(res, NAME_HELP);
+    const r = await miniRows(req), mine = r.rows.filter((x) => x.user_key === u.key).sort((a, b) => new Date(b.finished_at) - new Date(a.finished_at));
+    const t = L.tally(mine);
+    res.json({ user: mine.length ? mine[0].username : u.name, range: r.range, from: r.from, to: r.to, summary: { boards: mine.length, compared: t.compared, avgPct: L.avgPct(mine), mp: t.mp, top: t.top, pct: t.pct },
+      days: dayAvgs(mine), field: dayAvgs(r.rows),
+      boards: mine.map((x) => ({ id: x.board_id, number: x.number, day: x.day, finishedAt: x.finished_at, contract: x.contract, tricks: x.tricks, score: x.score, players: x.players, mp: x.mp, top: x.top, pct: x.pct, rank: x.rank })) });
+  });
+
   /* Daily results over time.  A "day result" is a player's average board percentage on one day (only days where they finished all 4
      boards and at least one other player did too).  Today's boards are only included when the person asking has finished today. */
   async function dailyRange(req) {
@@ -486,6 +512,15 @@ function createApp(pool, state = { problem: null }) {
   // forget all name merges: old spellings stop redirecting.  Nothing is deleted — every result stays under the name it was merged into.
   app.post('/api/admin/aliases/clear', admin, async (req, res) => {
     res.json({ cleared: (await q(`DELETE FROM aliases`)).rowCount });
+  });
+  // remove ONE player's results (for test players): POST /api/admin/player/delete { "user": "ZZTestDaily", "game": "daily" }
+  // daily -> only today's boards (or { "season": 20261228 }); mini -> every duplicate board; xmas -> the current challenge.
+  app.post('/api/admin/player/delete', admin, async (req, res) => {
+    const b = req.body || {}, u = L.cleanUser(b.user); if (!u) return bad(res, 'user must be 1-20 letters and numbers.');
+    const game = gameOf(b.game), season = b.season ? parseInt(b.season, 10) : game === 'daily' ? dailyToday() : game === 'xmas' ? await xmasSeason() : null;
+    const r = season === null ? await q(`DELETE FROM plays WHERE user_key = $1 AND board_id IN (SELECT id FROM boards WHERE game = $2)`, [u.key, game])
+      : await q(`DELETE FROM plays WHERE user_key = $1 AND board_id IN (SELECT id FROM boards WHERE game = $2 AND season = $3)`, [u.key, game, season]);
+    res.json({ user: u.name, game, season, resultsDeleted: r.rowCount });
   });
   // wipe TODAY's daily boards and results (for after you have tested it yourself)
   app.post('/api/admin/daily/reset', admin, async (req, res) => {

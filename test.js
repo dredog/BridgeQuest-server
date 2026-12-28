@@ -215,6 +215,17 @@ ok('daily leaderboard ranges: today / this week / this month / last n months / a
     const ds = await call('GET', '/api/daily/status'); assert.strictEqual(ds.body.total, 3); assert.strictEqual(ds.body.completed, 2); assert.strictEqual(ds.body.day, L.etDay(Date.now()));
     assert.ok(Date.parse(ds.body.resetsAt) > Date.now() && Date.parse(ds.body.resetsAt) - Date.now() <= 25 * 3600e3); assert.strictEqual(ds.body.yesterday, null);
     assert.ok(ds.body.entrants.every((e) => !('score' in e))); ok('daily: status shows the reset time and who played (no scores)');
+    // duplicate MiniBridge results for everyone, by date
+    const ml = await call('GET', '/api/mini/leaders?range=all'); assert.strictEqual(ml.status, 200); assert.ok(ml.body.players.length >= 2 && ml.body.players.every((p) => p.boards >= 1));
+    assert.strictEqual((await call('GET', '/api/mini/leaders?range=today')).status, 200); assert.strictEqual((await call('GET', '/api/mini/leaders?range=months&n=3')).status, 200);
+    const mp1 = await call('GET', '/api/mini/player/' + ml.body.players[0].user + '?range=all'); assert.strictEqual(mp1.status, 200);
+    assert.strictEqual(mp1.body.summary.boards, mp1.body.boards.length); assert.ok(mp1.body.boards.every((b) => b.contract && typeof b.pct !== 'undefined')); assert.ok(mp1.body.days.length >= 1);
+    assert.strictEqual((await call('GET', '/api/mini/player/not%20a%20name')).status, 400);
+    ok('duplicate MiniBridge: everyone\u2019s results by date range, and one player\u2019s boards with their average');
+    // remove one test player
+    assert.strictEqual((await call('POST', '/api/admin/player/delete', { user: 'Dc', game: 'daily' })).status, 401);
+    const pdl = await call('POST', '/api/admin/player/delete', { user: 'Dc', game: 'daily' }, HK); assert.strictEqual(pdl.body.resultsDeleted, 1);
+    assert.strictEqual((await call('GET', '/api/daily/status')).body.total, 2); ok('admin can remove one player from today\u2019s daily without touching anyone else');
     // pretend the day is over: move today's boards to yesterday -> public standings, play closed, a fresh set for today
     const yday = L.etPrevDay(Date.now());
     await pool.query(`UPDATE boards SET season = $1 WHERE game = 'daily'`, [yday]);
