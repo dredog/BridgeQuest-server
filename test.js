@@ -28,6 +28,11 @@ ok('matchpoints: beat = 1, tie = ½, alone on a board = no percentage yet');
 assert.ok(L.cleanUser('Max7') && !L.cleanUser('max the great') && !L.cleanUser('') && !L.cleanUser('a'.repeat(21)) && !L.cleanUser('bob!'));
 assert.throws(() => L.checkDeal({ N: [], E: [], S: [], W: [] })); 
 ok('usernames: letters and numbers only, 1–20 long');
+assert.strictEqual(L.etDay(Date.parse('2026-12-29T04:59:59Z')), 20261228); assert.strictEqual(L.etDay(Date.parse('2026-12-29T05:00:00Z')), 20261229);
+assert.strictEqual(Math.round(L.nextEtMidnight(Date.parse('2026-12-28T12:00:00Z')) / 1000), Date.parse('2026-12-29T05:00:00Z') / 1000);
+assert.strictEqual(Math.round(L.nextEtMidnight(Date.parse('2026-11-01T12:00:00Z')) / 1000), Date.parse('2026-11-02T05:00:00Z') / 1000);   // the 25-hour day
+assert.strictEqual(L.etPrevDay(Date.parse('2026-12-29T05:30:00Z')), 20261228); assert.strictEqual(L.etPrevDay(Date.parse('2026-11-02T20:00:00Z')), 20261101);
+ok('daily clock: days roll over at midnight Eastern, including the 25-hour fall-back day');
 
 // ---------- the web calls, against a real database ----------
 (async () => {
@@ -168,6 +173,45 @@ ok('usernames: letters and numbers only, 1–20 long');
     assert.strictEqual(nw.body.season, 2); assert.strictEqual((await call('GET', '/api/xmas/status')).body.closed, false);
     assert.strictEqual((await call('GET', '/api/leaderboard?game=xmas&season=1')).body.players.length, 2); ok('a new challenge starts fresh; the old one stays readable');
     await call('POST', '/api/admin/xmas/close', { close: '2099-01-01T00:00:00-05:00' }, HK);
+
+    // ---------- daily challenge ('daily'): 4 boards a day, reset at midnight Eastern ----------
+    const dnext = (user) => call('POST', '/api/next', { user, game: 'daily' });
+    const da = await dnext('Da'); assert.strictEqual(da.status, 200); assert.strictEqual(da.body.board.number, 1); assert.strictEqual(da.body.total, 4);
+    assert.strictEqual(da.body.board.season, L.etDay(Date.now()));
+    assert.strictEqual(+(await pool.query(`SELECT count(*) AS n FROM boards WHERE game = 'daily'`)).rows[0].n, 4);
+    assert.deepStrictEqual((await dnext('Db')).body.board.hands, da.body.board.hands); ok('daily: 4 boards are dealt for today, everyone gets the same hands');
+    for (let i = 1; i <= 4; i++) {
+      const g = await dnext('Da'); assert.strictEqual(g.body.board.number, i);
+      const r4 = await result('Da', g.body.board.id, '2H', 8);
+      if (i < 4) {
+        assert.strictEqual(r4.body.complete, false); assert.ok(!r4.body.results && !r4.body.you);
+        assert.strictEqual((await call('GET', `/api/board/${g.body.board.id}?user=Da&game=daily`)).status, 403);
+        assert.strictEqual((await call('GET', '/api/leaderboard?game=daily&user=Da')).status, 403);
+        assert.deepStrictEqual((await call('GET', '/api/player/Da?game=daily')).body.boards, []);
+      } else { assert.strictEqual(r4.body.complete, true); assert.strictEqual(r4.body.you.score, 110); }
+    }
+    ok('daily: nothing is shown until the 4th board is finished'); assert.strictEqual((await dnext('Da')).body.done, true);
+    for (let i = 1; i <= 4; i++) { const g = await dnext('Db'); await result('Db', g.body.board.id, '2H', 9); }
+    { const g = await dnext('Dc'); await result('Dc', g.body.board.id, '1N', 7); }
+    const dl = await call('GET', '/api/leaderboard?game=daily&user=Da');
+    assert.strictEqual(dl.status, 200); assert.deepStrictEqual(dl.body.players.map((p) => p.user), ['Db', 'Da']); assert.strictEqual(dl.body.closed, false); assert.strictEqual(dl.body.boardList.length, 4);
+    const dp = await call('GET', '/api/player/Da?game=daily'); assert.strictEqual(dp.body.complete, true); assert.strictEqual(dp.body.boards.length, 4); assert.strictEqual(dp.body.summary.pct, 0);
+    assert.strictEqual((await call('GET', '/api/leaderboard?game=daily&user=Dc')).status, 403); ok('daily: standings count only players who finished all 4');
+    const ds = await call('GET', '/api/daily/status'); assert.strictEqual(ds.body.total, 3); assert.strictEqual(ds.body.completed, 2); assert.strictEqual(ds.body.day, L.etDay(Date.now()));
+    assert.ok(Date.parse(ds.body.resetsAt) > Date.now() && Date.parse(ds.body.resetsAt) - Date.now() <= 25 * 3600e3); assert.strictEqual(ds.body.yesterday, null);
+    assert.ok(ds.body.entrants.every((e) => !('score' in e))); ok('daily: status shows the reset time and who played (no scores)');
+    // pretend the day is over: move today's boards to yesterday -> public standings, play closed, a fresh set for today
+    const yday = L.etPrevDay(Date.now());
+    await pool.query(`UPDATE boards SET season = $1 WHERE game = 'daily'`, [yday]);
+    const dg = await dnext('Dd'); assert.strictEqual(dg.body.board.number, 1); assert.notDeepStrictEqual(dg.body.board.hands, da.body.board.hands);
+    assert.strictEqual(+(await pool.query(`SELECT count(*) AS n FROM boards WHERE game = 'daily'`)).rows[0].n, 8);
+    const old = (await pool.query(`SELECT id FROM boards WHERE game = 'daily' AND season = $1 AND number = 1`, [yday])).rows[0];
+    assert.strictEqual((await result('Dd', old.id, '2H', 8)).status, 403);
+    const pub = await call('GET', `/api/leaderboard?game=daily&season=${yday}`); assert.strictEqual(pub.status, 200); assert.strictEqual(pub.body.closed, true); assert.strictEqual(pub.body.players.length, 2);
+    assert.strictEqual((await call('GET', `/api/board/${old.id}?game=daily`)).status, 200);
+    assert.strictEqual((await call('GET', '/api/daily/status')).body.yesterday, yday);
+    assert.strictEqual((await call('POST', '/api/admin/daily/reset')).status, 401); assert.strictEqual((await call('POST', '/api/admin/daily/reset', null, HK)).body.boardsDeleted, 4);
+    ok('daily: at midnight the old boards close (standings go public) and today gets new boards');
 
     // ---------- merging names ----------
     await call('POST', '/api/progress', { id: 'pidMaxOne', name: 'Max y', avatar: '🦉', results: { opening: { best: { grade: 'A' } } } });

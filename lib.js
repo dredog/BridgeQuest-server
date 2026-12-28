@@ -93,10 +93,22 @@ function xmasIsClosed(now, closeAt) { const t = Date.parse(closeAt); return Numb
 /* Average of a player's per-board percentages (boards nobody else played yet are left out). */
 function avgPct(rows) { const p = rows.filter((r) => r.pct !== null && r.pct !== undefined).map((r) => r.pct); return p.length ? Math.round((p.reduce((a, b) => a + b, 0) / p.length) * 10) / 10 : null; }
 
+/* The DAILY challenge runs on Eastern-time calendar days.  A "day id" is the date as a number, e.g. 20261228. */
+const ET = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
+function etDay(ms) { return +ET.format(new Date(ms)).replace(/-/g, ''); }
+// first moment (ms, to the minute) that belongs to a different Eastern day than `ms` — i.e. the coming midnight
+function nextEtMidnight(ms) {
+  const d = etDay(ms); let lo = ms, hi = ms + 26 * 3600e3;          // etDay(lo) === d, etDay(hi) !== d
+  while (hi - lo > 1000) { const mid = Math.floor((lo + hi) / 2); if (etDay(mid) === d) lo = mid; else hi = mid; }
+  return hi;
+}
+// the day id of the Eastern day before the one containing `ms`
+function etPrevDay(ms) { const d = etDay(ms); let lo = ms - 26 * 3600e3, hi = ms; while (hi - lo > 1000) { const mid = Math.floor((lo + hi) / 2); if (etDay(mid) === d) hi = mid; else lo = mid; } return etDay(lo); }
+
 const USER_RE = /^[A-Za-z0-9]{1,20}$/;
 function cleanUser(name) {
   const s = String(name == null ? '' : name).trim();
   return USER_RE.test(s) ? { name: s, key: s.toLowerCase() } : null;
 }
 
-module.exports = { SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct };
+module.exports = { SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay };
