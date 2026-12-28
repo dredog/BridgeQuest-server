@@ -358,6 +358,55 @@ function createApp(pool, state = { problem: null }) {
     res.json({ season, total: entrants.length, completed: entrants.filter((e) => e.finished >= XMAS_BOARDS).length, boards: XMAS_BOARDS, closed: await xmasClosed(), entrants });
   });
 
+  /* Daily results over time.  A "day result" is a player's average board percentage on one day (only days where they finished all 4
+     boards and at least one other player did too).  Today's boards are only included when the person asking has finished today. */
+  async function dailyRange(req) {
+    const now = Date.now(), today = L.etDay(now), range = ['today', 'week', 'month', 'months', 'all'].includes(req.query.range) ? req.query.range : 'week';
+    const [from, to] = L.rangeBounds(range, req.query.n, today);
+    const viewer = await resolveUser(req.query.viewer || req.query.user);
+    const viewerDone = !!viewer && (await dailyFinished(viewer.key, today)) >= DAILY_BOARDS;
+    const hi = to >= today && !viewerDone ? L.etPrevDay(now) : to;
+    const rows = from <= hi ? await scored(`b.game = 'daily' AND b.season BETWEEN $1 AND $2`, [from, hi]) : [];
+    const days = new Map();                                   // day -> user_key -> { user, pcts[], mp, top }
+    for (const r of rows) {
+      if (!days.has(r.season)) days.set(r.season, new Map());
+      const d = days.get(r.season); if (!d.has(r.user_key)) d.set(r.user_key, { user: r.username, pcts: [], mp: 0, top: 0 });
+      const e = d.get(r.user_key); e.user = r.username; e.mp += r.mp; e.top += r.top; if (r.pct !== null && r.pct !== undefined) e.pcts.push(r.pct);
+    }
+    // one result per player per day; days nobody could be compared on are left out
+    const byDay = new Map();
+    for (const [day, m] of days) {
+      const list = [...m.entries()].map(([key, e]) => ({ key, user: e.user, pct: L.mean(e.pcts), mp: e.mp, top: e.top })).filter((x) => x.pct !== null);
+      list.forEach((x) => { x.rank = list.filter((o) => o.pct > x.pct).length + 1; x.players = list.length; });
+      if (list.length) byDay.set(day, list);
+    }
+    return { range, from, to: hi, today, includesToday: hi >= today, viewerDone, byDay };
+  }
+  app.get('/api/daily/leaders', async (req, res) => {
+    const r = await dailyRange(req);
+    if (r.range === 'today' && !r.includesToday) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see the standings.', 403);
+    const by = new Map();
+    for (const [day, list] of [...r.byDay.entries()].sort((a, b) => a[0] - b[0])) for (const x of list) {
+      if (!by.has(x.key)) by.set(x.key, { user: x.user, days: [], mp: 0, top: 0 });
+      const e = by.get(x.key); e.user = x.user; e.days.push({ day, pct: x.pct }); e.mp += x.mp; e.top += x.top;
+    }
+    const players = [...by.values()].map((e) => ({ user: e.user, days: e.days.length, avgPct: L.mean(e.days.map((d) => d.pct)), bestPct: Math.max(...e.days.map((d) => d.pct)),
+      bestDay: e.days.reduce((a, b) => (b.pct > a.pct ? b : a)).day, lastDay: e.days[e.days.length - 1].day, mp: e.mp, top: e.top }))
+      .sort((a, b) => b.avgPct - a.avgPct || b.days - a.days || a.user.localeCompare(b.user));
+    res.json({ range: r.range, from: r.from, to: r.to, includesToday: r.includesToday, days: r.byDay.size, players });
+  });
+  /* Chart data: for up to 4 players, their percentage on each day, plus the field average each day (everyone who finished that day). */
+  app.get('/api/daily/history', async (req, res) => {
+    const names = String(req.query.users || '').split(',').map((x) => x.trim()).filter(Boolean).slice(0, 4);
+    const keys = []; for (const n of names) { const u = await resolveUser(n); if (u) keys.push(u); }
+    const r = await dailyRange(req);
+    const days = [...r.byDay.keys()].sort((a, b) => a - b);
+    const field = days.map((day) => ({ day, pct: L.mean(r.byDay.get(day).map((x) => x.pct)), players: r.byDay.get(day).length }));
+    const series = keys.map((u) => ({ user: u.name, points: days.map((day) => { const x = r.byDay.get(day).find((y) => y.key === u.key); return x ? { day, pct: x.pct, rank: x.rank, players: x.players, mp: x.mp, top: x.top } : null; }).filter(Boolean) }));
+    series.forEach((s) => { const x = keys.find((k) => k.name === s.user); const hit = [...r.byDay.values()].flat().find((y) => y.key === x.key); if (hit) s.user = hit.user; });
+    res.json({ range: r.range, from: r.from, to: r.to, includesToday: r.includesToday, field, series });
+  });
+
   /* The Daily Challenge: today's id, when it resets, yesterday's id, and who has played today (names and counts only — no scores). */
   app.get('/api/daily/status', async (req, res) => {
     const now = Date.now(), today = L.etDay(now);

@@ -105,10 +105,28 @@ function nextEtMidnight(ms) {
 // the day id of the Eastern day before the one containing `ms`
 function etPrevDay(ms) { const d = etDay(ms); let lo = ms - 26 * 3600e3, hi = ms; while (hi - lo > 1000) { const mid = Math.floor((lo + hi) / 2); if (etDay(mid) === d) hi = mid; else lo = mid; } return etDay(lo); }
 
+/* Date ranges for the daily leaderboards.  Days are ids like 20261228 (Eastern dates); everything here is plain calendar arithmetic.
+   range: 'today' | 'week' (Monday to today) | 'month' (the 1st to today) | 'months' (the last n months, rolling) | 'all'.  Returns [from, to] day ids. */
+const dayDate = (id) => new Date(Date.UTC(Math.floor(id / 10000), Math.floor(id / 100) % 100 - 1, id % 100));
+const dayId = (d) => d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
+function rangeBounds(range, n, today) {
+  const t = dayDate(today);
+  if (range === 'week') { const back = (t.getUTCDay() + 6) % 7; return [dayId(new Date(t.getTime() - back * 86400e3)), today]; }
+  if (range === 'month') return [Math.floor(today / 100) * 100 + 1, today];
+  if (range === 'months') {
+    const k = Math.min(60, Math.max(1, parseInt(n, 10) || 1)), f = new Date(t.getTime());
+    f.setUTCDate(1); f.setUTCMonth(f.getUTCMonth() - k); f.setUTCDate(Math.min(t.getUTCDate(), new Date(Date.UTC(f.getUTCFullYear(), f.getUTCMonth() + 1, 0)).getUTCDate()));
+    return [dayId(new Date(f.getTime() + 86400e3)), today];            // "last 3 months" = the 3 months ending today
+  }
+  if (range === 'all') return [20200101, today];
+  return [today, today];
+}
+const mean = (a) => (a.length ? Math.round((a.reduce((x, y) => x + y, 0) / a.length) * 10) / 10 : null);
+
 const USER_RE = /^[A-Za-z0-9]{1,20}$/;
 function cleanUser(name) {
   const s = String(name == null ? '' : name).trim();
   return USER_RE.test(s) ? { name: s, key: s.toLowerCase() } : null;
 }
 
-module.exports = { SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay };
+module.exports = { SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay, rangeBounds, dayDate, dayId, mean };

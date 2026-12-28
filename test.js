@@ -33,6 +33,10 @@ assert.strictEqual(Math.round(L.nextEtMidnight(Date.parse('2026-12-28T12:00:00Z'
 assert.strictEqual(Math.round(L.nextEtMidnight(Date.parse('2026-11-01T12:00:00Z')) / 1000), Date.parse('2026-11-02T05:00:00Z') / 1000);   // the 25-hour day
 assert.strictEqual(L.etPrevDay(Date.parse('2026-12-29T05:30:00Z')), 20261228); assert.strictEqual(L.etPrevDay(Date.parse('2026-11-02T20:00:00Z')), 20261101);
 ok('daily clock: days roll over at midnight Eastern, including the 25-hour fall-back day');
+assert.deepStrictEqual(L.rangeBounds('week', 0, 20261228), [20261228, 20261228]); assert.deepStrictEqual(L.rangeBounds('week', 0, 20261231), [20261228, 20261231]);
+assert.deepStrictEqual(L.rangeBounds('month', 0, 20261228), [20261201, 20261228]); assert.deepStrictEqual(L.rangeBounds('months', 3, 20261228), [20260929, 20261228]);
+assert.deepStrictEqual(L.rangeBounds('months', 1, 20260331), [20260301, 20260331]); assert.deepStrictEqual(L.rangeBounds('all', 0, 20261228), [20200101, 20261228]);
+ok('daily leaderboard ranges: today / this week / this month / last n months / all time');
 
 // ---------- the web calls, against a real database ----------
 (async () => {
@@ -197,6 +201,17 @@ ok('daily clock: days roll over at midnight Eastern, including the 25-hour fall-
     assert.strictEqual(dl.status, 200); assert.deepStrictEqual(dl.body.players.map((p) => p.user), ['Db', 'Da']); assert.strictEqual(dl.body.closed, false); assert.strictEqual(dl.body.boardList.length, 4);
     const dp = await call('GET', '/api/player/Da?game=daily'); assert.strictEqual(dp.body.complete, true); assert.strictEqual(dp.body.boards.length, 4); assert.strictEqual(dp.body.summary.pct, 0);
     assert.strictEqual((await call('GET', '/api/leaderboard?game=daily&user=Dc')).status, 403); ok('daily: standings count only players who finished all 4');
+    
+    // leaders over time: today only counts for people who have finished today
+    const lt = await call('GET', '/api/daily/leaders?range=today&user=Da'); assert.strictEqual(lt.status, 200); assert.deepStrictEqual(lt.body.players.map((p) => p.user), ['Db', 'Da']);
+    assert.strictEqual((await call('GET', '/api/daily/leaders?range=today&user=Dc')).status, 403); assert.strictEqual((await call('GET', '/api/daily/leaders?range=today')).status, 403);
+    assert.strictEqual((await call('GET', '/api/daily/leaders?range=all')).body.players.length, 0);           // nobody asking has finished -> today stays hidden
+    const la = await call('GET', '/api/daily/leaders?range=all&user=Db'); assert.strictEqual(la.body.players.length, 2); assert.strictEqual(la.body.players[0].user, 'Db'); assert.strictEqual(la.body.players[0].days, 1);
+    const lm = await call('GET', '/api/daily/leaders?range=months&n=3&user=Da'); assert.strictEqual(lm.body.players.length, 2);
+    const hs = await call('GET', '/api/daily/history?users=Da,Db&range=all&viewer=Da'); assert.strictEqual(hs.status, 200); assert.strictEqual(hs.body.series.length, 2);
+    assert.strictEqual(hs.body.series[0].points.length, 1); assert.strictEqual(hs.body.series[0].points[0].pct, 0); assert.strictEqual(hs.body.series[1].points[0].pct, 100); assert.strictEqual(hs.body.field[0].pct, 50);
+    assert.strictEqual((await call('GET', '/api/daily/history?users=Da,Db&range=all')).body.series[0].points.length, 0);
+    ok('daily: leaders and history by date range; today stays hidden from people who have not finished it');
     const ds = await call('GET', '/api/daily/status'); assert.strictEqual(ds.body.total, 3); assert.strictEqual(ds.body.completed, 2); assert.strictEqual(ds.body.day, L.etDay(Date.now()));
     assert.ok(Date.parse(ds.body.resetsAt) > Date.now() && Date.parse(ds.body.resetsAt) - Date.now() <= 25 * 3600e3); assert.strictEqual(ds.body.yesterday, null);
     assert.ok(ds.body.entrants.every((e) => !('score' in e))); ok('daily: status shows the reset time and who played (no scores)');
