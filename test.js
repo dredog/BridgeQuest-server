@@ -38,6 +38,23 @@ assert.deepStrictEqual(L.rangeBounds('month', 0, 20261228), [20261201, 20261228]
 assert.deepStrictEqual(L.rangeBounds('months', 1, 20260331), [20260301, 20260331]); assert.deepStrictEqual(L.rangeBounds('all', 0, 20261228), [20200101, 20261228]);
 ok('daily leaderboard ranges: today / this week / this month / last n months / all time');
 
+// par and progress merging (no database needed)
+{
+  const hands = L.dealBestSouth();
+  const dd = { N: { S: 9, H: 9, N: 9, D: 9, C: 9 }, S: { S: 10, H: 8, N: 9, D: 7, C: 7 } };
+  const par = L.parSummary(dd, hands);
+  assert.strictEqual(par.declarer, L.hcp(hands.N) > L.hcp(hands.S) ? 'N' : 'S');
+  if (par.declarer === 'S') { assert.strictEqual(par.contract, '4S'); assert.strictEqual(par.score, 420); assert.strictEqual(par.tricks, 10); }
+  assert.strictEqual(L.parSummary({ N: dd.N }, hands), null); assert.ok(L.checkDD(dd)); assert.ok(!L.checkDD({ N: dd.N, S: { S: 14, H: 1, N: 1, D: 1, C: 1 } }));
+  ok('par: the best score for the declarer with all cards face up (4S making 10 = 420)');
+  const dev1 = { opening: { attempts: 2, history: [{ date: '2026-12-01', pct: 70 }, { date: '2026-12-02', pct: 85 }], best: { pct: 85, grade: 'B' } } };
+  const dev2 = { opening: { attempts: 1, history: [{ date: '2026-12-02', pct: 85 }, { date: '2026-12-09', pct: 95 }], best: { pct: 95, grade: 'A' } }, leads: { attempts: 1, history: [{ date: '2026-12-10', pct: 60 }], best: { pct: 60, grade: 'D' } } };
+  const m = L.mergeResults(dev1, dev2);
+  assert.strictEqual(m.opening.history.length, 3); assert.strictEqual(m.opening.best.pct, 95); assert.ok(m.leads);
+  assert.deepStrictEqual(L.mergeResults(m, dev1).opening.history.length, 3); assert.deepStrictEqual(L.mergeResults(m, m), m);
+  ok('lesson progress from two devices merges: nothing lost, nothing counted twice');
+}
+
 // ---------- the web calls, against a real database ----------
 (async () => {
   if (!process.env.DATABASE_URL) { console.log('\nDATABASE_URL not set — skipped the database part.'); return; }
@@ -253,6 +270,44 @@ ok('daily leaderboard ranges: today / this week / this month / last n months / a
     await call('POST', '/api/progress', { id: 'pidMaxOne', name: 'Max y', avatar: '🦉', results: { opening: { best: { grade: 'A' } } } });
     assert.strictEqual((await call('GET', '/api/progress')).body.players.filter((p) => p.name === 'MaxAsbury').length, 2); ok('merging names: results and lesson profiles move to the new name, old spellings keep pointing at it');
     const opt = await call('OPTIONS', '/api/next'); assert.strictEqual(opt.status, 204); assert.strictEqual(opt.headers.get('access-control-allow-origin'), '*'); ok('the app on another website is allowed to call the server');
+    // ---------- par, robots and progress sync ----------
+    const fresh = await call('POST', '/api/admin/boards', { hands: L.dealBestSouth() }, { 'X-Admin-Key': 'testkey' });     // a board nobody has played yet
+    const mb = (await next('Zed')).body.board; const mb2 = mb.id; assert.strictEqual(mb2, fresh.body.board.id);
+    assert.strictEqual(mb.par, undefined);                                                    // par is never handed out with a board that is still to be played
+    const rp = { N: { S: 9, H: 9, N: 9, D: 9, C: 9 }, S: { S: 10, H: 8, N: 9, D: 7, C: 7 } };
+    assert.strictEqual((await call('POST', '/api/admin/par', { items: [{ boardId: mb2, dd: rp }] })).status, 401);
+    const miss = await call('GET', '/api/admin/par/missing', null, { 'X-Admin-Key': 'testkey' }); assert.ok(miss.body.boards.some((x) => x.id === mb2) && miss.body.boards[0].hands.S.length === 13);
+    const sv = await call('POST', '/api/admin/par', { items: [{ boardId: mb2, dd: rp }, { boardId: mb2, dd: { N: {}, S: {} } }, { boardId: 987654, dd: rp }] }, { 'X-Admin-Key': 'testkey' });
+    assert.deepStrictEqual(sv.body, { saved: 1, skipped: 2 });
+    assert.ok(!(await call('GET', '/api/admin/par/missing', null, { 'X-Admin-Key': 'testkey' })).body.boards.some((x) => x.id === mb2));
+    await result('RoboRita', mb2, '3N', 10); await result('Zed', mb2, '3N', 9); await next('Yan'); await result('Yan', mb2, '2N', 7);
+    const withBots = await call('GET', `/api/board/${mb2}?user=Zed`), noBots = await call('GET', `/api/board/${mb2}?user=Zed&bots=0`);
+    assert.ok(withBots.body.board.par && withBots.body.board.par.contract && withBots.body.board.par.score >= 400);
+    assert.strictEqual(withBots.body.results.length, 3); assert.strictEqual(noBots.body.results.length, 2);
+    assert.strictEqual(withBots.body.you.pct, 50); assert.strictEqual(noBots.body.you.pct, 100);
+    assert.ok(withBots.body.results.find((x) => x.user === 'RoboRita').bot && !withBots.body.results.find((x) => x.user === 'Zed').bot);
+    const lbB = await call('GET', '/api/leaderboard'), lbN = await call('GET', '/api/leaderboard?bots=0');
+    assert.ok(lbB.body.players.some((p) => p.user === 'RoboRita' && p.bot)); assert.ok(!lbN.body.players.some((p) => p.user === 'RoboRita'));
+    assert.strictEqual((await call('GET', '/api/mini/leaders?bots=0')).body.players.some((p) => p.bot), false);
+    assert.strictEqual((await call('GET', '/api/player/Zed?bots=0')).body.boards.find((x) => x.id === mb2).pct, 100);
+    assert.ok((await call('GET', '/api/player/Zed')).body.boards.find((x) => x.id === mb2).par.contract);
+    const fin2 = await call('POST', '/api/result', { user: 'Zed', boardId: mb2, contract: '3N', tricks: 9, bots: false }); assert.strictEqual(fin2.body.you.pct, 100);
+    ok('par comes from the admin-filled double-dummy table; robots can be left out of matchpoints, boards and leaderboards');
+    await call('POST', '/api/progress', { id: 'pidLaptop', name: 'Mia', avatar: '🦊', results: { opening: { attempts: 1, history: [{ date: '2026-12-01', pct: 80 }], best: { pct: 80, grade: 'B' } } }, prefs: { hideBots: true, t: 5 } });
+    await call('POST', '/api/progress', { id: 'pidLaptop', name: 'Mia', avatar: '🦊', results: { leads: { attempts: 1, history: [{ date: '2026-12-03', pct: 90 }], best: { pct: 90, grade: 'A' } } } });
+    const mia = await call('GET', '/api/progress/by-name/mia'); assert.strictEqual(mia.body.players.length, 1);
+    assert.deepStrictEqual(Object.keys(mia.body.players[0].results).sort(), ['leads', 'opening']); assert.strictEqual(mia.body.players[0].prefs.hideBots, true);
+    assert.strictEqual((await call('GET', '/api/progress/by-name/M%20i-a')).body.players.length, 1); assert.strictEqual((await call('GET', '/api/progress/by-name/nobodyhere')).body.players.length, 0);
+    {
+      const today = (await call('GET', '/api/daily/status')).body.day;
+      await call('POST', '/api/next', { user: 'Pia', game: 'daily' }); await call('POST', '/api/next', { user: 'Sol', game: 'daily' });
+      for (let i = 0; i < 4; i++) { const d = (await call('POST', '/api/next', { user: 'Pia', game: 'daily' })).body; if (d.board) await result('Pia', d.board.id, '1N', 7); }
+      assert.strictEqual((await call('GET', `/api/player/Pia?game=daily&viewer=Sol`)).status, 403);                // Sol has not finished today: no peeking at Pia's boards
+      assert.strictEqual((await call('GET', `/api/player/Pia?game=daily&viewer=Pia`)).status, 200);
+      assert.strictEqual((await call('GET', `/api/player/Pia?game=daily&season=${today - 1}&viewer=Sol`)).status, 200);   // past days are public
+    }
+    ok('daily: other players\u2019 boards from today stay hidden until you have finished; past days are open');
+    ok('lesson progress: a stale copy never wipes newer lessons; a profile can be found by name on another device');
     console.log(`\nAll ${n} checks passed.`);
   } finally {
     srv.close(); await pool.end(); await admin.query('DROP SCHEMA IF EXISTS bq_test CASCADE'); await admin.end();

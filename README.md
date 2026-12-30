@@ -65,6 +65,20 @@ Cards are written suit then rank: `SA`, `HT`, `D4`, `C2`. Contracts are level th
 | `POST /api/admin/reset` | Starts a fresh season: new boards and a new leaderboard. Old seasons are kept. |
 | `POST /api/admin/boards` with `{ "hands": {N:[…],E:[…],S:[…],W:[…]}, "game": "mini" }` | Adds a deal you chose yourself. Use `"game": "bridge"` for the full bridge game later. |
 
+| `GET /api/admin/par/missing` | Boards that have no "par" yet (id and hands). Used by `play/tools/par-fill.py` in the site repo. |
+| `POST /api/admin/par` with `{ "items": [{ "boardId": 12, "dd": { "N": {S,H,N,D,C}, "S": {S,H,N,D,C} } }] }` | Saves double-dummy trick counts (tricks North / South take as declarer in each strain). The server turns them into "par" with the MiniBridge scoring. |
+
+**Par** is the best score the declarer could get with all four hands face up and perfect play. Boards show it after you finish them
+(`board.par` in `/api/board/:id`, `par` on each row of `/api/player`).
+
+**Robots.** `RoboRita` and `RoboRandy` (plus any names in the optional `BOTS` variable, comma separated) are flagged `bot: true` in results.
+Add `?bots=0` to any read call (or `"bots": false` in the body of `/api/result`) and matchpoints, percentages and rankings are worked
+out without them. The app stores each player's choice with their lesson profile.
+
+**Lesson progress** is merged, never replaced: `POST /api/progress` combines what it receives with what is stored for that profile
+(best result per lesson wins, histories are joined). `GET /api/progress/by-name/Mia` finds every record saved under a name, so a new
+phone can fetch it.
+
 Example reset from a terminal:
 
     curl -X POST https://<your-domain>/api/admin/reset -H "X-Admin-Key: yourword"

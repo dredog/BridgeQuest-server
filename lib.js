@@ -123,10 +123,50 @@ function rangeBounds(range, n, today) {
 }
 const mean = (a) => (a.length ? Math.round((a.reduce((x, y) => x + y, 0) / a.length) * 10) / 10 : null);
 
+/* "Par" for a MiniBridge board: the best score the declarer's side could get if all four hands were face up and everyone played
+   perfectly (double-dummy).  `dd` holds the exact trick counts, worked out by tools/par-fill.py:
+   dd = { N: {N,S,H,D,C}, S: {N,S,H,D,C} }  -> the tricks North (or South) takes as declarer in each strain, West/East leading.
+   The declarer is the North/South hand with more high-card points (South when level) - the same rule the app uses. */
+const STRAINS = ['S', 'H', 'N', 'D', 'C'];
+function parSummary(dd, hands) {
+  if (!dd || !hands || !dd.N || !dd.S) return null;
+  const declarer = hcp(hands.N) > hcp(hands.S) ? 'N' : 'S', t = dd[declarer];
+  if (!t) return null;
+  let best = null;
+  for (const st of STRAINS) for (let level = 1; level <= 7; level++) {
+    if (!Number.isInteger(t[st])) return null;
+    const score = miniScore({ level, strain: st }, t[st]);
+    if (!best || score > best.score) best = { level, strain: st, tricks: t[st], score };      // ties keep the lower, earlier one
+  }
+  return Object.assign({ declarer, contract: best.level + best.strain, makes: t }, best);
+}
+function checkDD(dd) {
+  const ok = (r) => r && STRAINS.every((s) => Number.isInteger(r[s]) && r[s] >= 0 && r[s] <= 13);
+  return !!dd && ok(dd.N) && ok(dd.S);
+}
+
+/* Lesson progress from two devices (or two saves) combined: nothing is ever lost.
+   Per lesson: history entries are joined (the same entry is kept once), the best result is the better of the two. */
+function mergeLesson(x, y) {
+  if (!x) return y; if (!y) return x;
+  const seen = new Set(), history = [];
+  for (const h of (x.history || []).concat(y.history || [])) { const k = h.date + '|' + h.pct + '|' + (h.secs || ''); if (!seen.has(k)) { seen.add(k); history.push(h); } }
+  history.sort((a, b) => new Date(a.date) - new Date(b.date));
+  let best = x.best || y.best;
+  for (const b of [x.best, y.best]) if (b && best && b !== best) { if (b.pct > best.pct || (b.pct === best.pct && b.challenge && !best.challenge)) best = b; else if (b.challenge && !best.challenge) best = Object.assign({}, best, { challenge: true }); }
+  return Object.assign({}, x, y, { attempts: Math.max(x.attempts || 0, y.attempts || 0, history.length), history, best });
+}
+function mergeResults(a, b) {
+  const out = {};
+  for (const k of new Set(Object.keys(a || {}).concat(Object.keys(b || {})))) { const m = mergeLesson((a || {})[k], (b || {})[k]); if (m) out[k] = m; }
+  return out;
+}
+const bigger = (a, b) => (a && b ? ((b.hands || 0) > (a.hands || 0) ? b : a) : a || b || null);
+
 const USER_RE = /^[A-Za-z0-9]{1,20}$/;
 function cleanUser(name) {
   const s = String(name == null ? '' : name).trim();
   return USER_RE.test(s) ? { name: s, key: s.toLowerCase() } : null;
 }
 
-module.exports = { SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay, rangeBounds, dayDate, dayId, mean };
+module.exports = { parSummary, checkDD, mergeLesson, mergeResults, bigger, SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay, rangeBounds, dayDate, dayId, mean };
