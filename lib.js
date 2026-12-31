@@ -123,6 +123,66 @@ function rangeBounds(range, n, today) {
 }
 const mean = (a) => (a.length ? Math.round((a.reduce((x, y) => x + y, 0) / a.length) * 10) / 10 : null);
 
+/* ---------- MiniBridge Plus: which side gets the auction ----------
+   A port of the app's own rules (openingBid / plusSetup in play/index.html) so the server can deal only boards that Plus can bid.
+   play/tests/server-plus-check.js in the site repo compares this with the app's engine on thousands of deals - keep them in step. */
+const lens = (cards) => { const L = { S: 0, H: 0, D: 0, C: 0 }; for (const c of cards) L[c[0]]++; return L; };
+const isBalanced = (cards) => { const v = Object.values(lens(cards)); return !v.some((n) => n < 2) && v.filter((n) => n === 2).length <= 1; };
+function isSemiBalancedOK(cards) {                 // 5-4-2-2 with a high card (A, K or Q) in both doubletons
+  const l = lens(cards); if (Object.values(l).sort((a, b) => b - a).join('') !== '5422') return false;
+  return SUITS.filter((s) => l[s] === 2).every((s) => cards.some((c) => c[0] === s && 'AKQ'.includes(c[1])));
+}
+const isNTShape = (cards) => isBalanced(cards) || isSemiBalancedOK(cards);
+// 'P' (cannot open), a bid like '1S', or null (too strong for the camp's opening rules)
+function openingBid(cards) {
+  const p = hcp(cards), l = lens(cards);
+  if (p < 12) return 'P';
+  if (p > 21 && !(isBalanced(cards) && p >= 25 && p <= 27)) return null;
+  if (l.S >= 5 && l.S >= l.H) return '1S';
+  if (l.H >= 5) return '1H';
+  if (isNTShape(cards)) { if (p >= 15 && p <= 17) return '1N'; if (p >= 20 && p <= 21) return '2N'; if (p >= 25 && p <= 27) return '3N'; }
+  if (l.C > l.D) return '1C';
+  if (l.D > l.C) return '1D';
+  return l.D === 3 ? '1C' : '1D';
+}
+const nextSeatOf = (s) => SEATS[(SEATS.indexOf(s) + 1) % 4], sideOfSeat = (s) => (s === 'N' || s === 'S' ? 'NS' : 'EW'), partnerOfSeat = (s) => SEATS[(SEATS.indexOf(s) + 2) % 4];
+function plusSetup(hands, dealer) {
+  const h = {}, open = {};
+  for (const s of SEATS) { h[s] = hcp(hands[s]); open[s] = openingBid(hands[s]); }
+  if (SEATS.some((s) => open[s] === null)) return { redeal: true };
+  const order = [dealer]; for (let i = 1; i < 4; i++) order.push(nextSeatOf(order[i - 1]));
+  const openers = order.filter((s) => open[s] !== 'P');
+  if (!openers.length) return { redeal: true };
+  const ns = h.N + h.S, ew = h.E + h.W, contested = new Set(openers.map(sideOfSeat)).size === 2;
+  const side = !contested ? sideOfSeat(openers[0]) : ns !== ew ? (ns > ew ? 'NS' : 'EW') : sideOfSeat(openers[0]);
+  const opener = openers.find((s) => sideOfSeat(s) === side);
+  return { hcp: h, side, opener, responder: partnerOfSeat(opener) };
+}
+// a random deal that MiniBridge Plus can bid (nobody too strong, somebody can open), for this dealer
+function dealPlus(dealer, randInt = crypto.randomInt) {
+  for (;;) {
+    const d = shuffledDeck(randInt), hands = { N: sortHand(d.slice(0, 13)), E: sortHand(d.slice(13, 26)), S: sortHand(d.slice(26, 39)), W: sortHand(d.slice(39)) };
+    if (!plusSetup(hands, dealer).redeal) return hands;
+  }
+}
+const dealerForBoard = (n) => SEATS[(n - 1) % 4];          // board 1 North, 2 East, 3 South, 4 West, then around again
+/* Plus par: the best score the BIDDING side could get (either partner declaring, any contract) with every card face up.
+   Returned from the bidding side's point of view: { side, declarer, contract, tricks, score }. */
+function parPlus(dd, hands, dealer) {
+  const st = plusSetup(hands, dealer); if (st.redeal || !dd) return null;
+  const seats = st.side === 'NS' ? ['N', 'S'] : ['E', 'W'];
+  let best = null;
+  for (const seat of seats) {
+    const t = dd[seat]; if (!t) return null;
+    for (const strain of STRAINS) for (let level = 1; level <= 7; level++) {
+      if (!Number.isInteger(t[strain])) return null;
+      const score = miniScore({ level, strain }, t[strain]);
+      if (!best || score > best.score) best = { side: st.side, declarer: seat, contract: level + strain, level, strain, tricks: t[strain], score };
+    }
+  }
+  return best;
+}
+
 /* "Par" for a MiniBridge board: the best score the declarer's side could get if all four hands were face up and everyone played
    perfectly (double-dummy).  `dd` holds the exact trick counts, worked out by tools/par-fill.py:
    dd = { N: {N,S,H,D,C}, S: {N,S,H,D,C} }  -> the tricks North (or South) takes as declarer in each strain, West/East leading.
@@ -169,4 +229,4 @@ function cleanUser(name) {
   return USER_RE.test(s) ? { name: s, key: s.toLowerCase() } : null;
 }
 
-module.exports = { parSummary, checkDD, mergeLesson, mergeResults, bigger, SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay, rangeBounds, dayDate, dayId, mean };
+module.exports = { parPlus, plusSetup, dealPlus, dealerForBoard, openingBid, parSummary, checkDD, mergeLesson, mergeResults, bigger, SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay, rangeBounds, dayDate, dayId, mean };

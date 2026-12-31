@@ -26,7 +26,7 @@ const DAILY_BOARDS = 4;
 // Robot players.  Their results are real results, but everyone can switch them off for their own comparisons (?bots=0 on the
 // read calls, bots:false in the body of /api/result): then matchpoints, percentages and rankings are worked out without them.
 // Extra robot names can be added in the BOTS setting (comma separated).
-const BOT_KEYS = new Set(['roborita', 'roborandy', 'robowillie'].concat(String(process.env.BOTS || '').toLowerCase().split(/[\s,]+/).filter(Boolean)));
+const BOT_KEYS = new Set(['roborita'].concat(String(process.env.BOTS || '').toLowerCase().split(/[\s,]+/).filter(Boolean)));
 const isBot = (key) => BOT_KEYS.has(String(key || '').toLowerCase());
 const noBotsOf = (req) => (req.query && req.query.bots === '0') || (req.body && req.body.bots === false);
 
