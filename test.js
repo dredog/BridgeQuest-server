@@ -280,12 +280,12 @@ ok('daily leaderboard ranges: today / this week / this month / last n months / a
     const sv = await call('POST', '/api/admin/par', { items: [{ boardId: mb2, dd: rp }, { boardId: mb2, dd: { N: {}, S: {} } }, { boardId: 987654, dd: rp }] }, { 'X-Admin-Key': 'testkey' });
     assert.deepStrictEqual(sv.body, { saved: 1, skipped: 2 });
     assert.ok(!(await call('GET', '/api/admin/par/missing', null, { 'X-Admin-Key': 'testkey' })).body.boards.some((x) => x.id === mb2));
-    await result('RoboRita', mb2, '3N', 10); await result('Zed', mb2, '3N', 9); await next('Yan'); await result('Yan', mb2, '2N', 7);
+    await result('RoboRita', mb2, '3N', 10); await result('RoboWillie', mb2, '4S', 9); await result('Zed', mb2, '3N', 9); await next('Yan'); await result('Yan', mb2, '2N', 7);
     const withBots = await call('GET', `/api/board/${mb2}?user=Zed`), noBots = await call('GET', `/api/board/${mb2}?user=Zed&bots=0`);
     assert.ok(withBots.body.board.par && withBots.body.board.par.contract && withBots.body.board.par.score >= 400);
-    assert.strictEqual(withBots.body.results.length, 3); assert.strictEqual(noBots.body.results.length, 2);
-    assert.strictEqual(withBots.body.you.pct, 50); assert.strictEqual(noBots.body.you.pct, 100);
-    assert.ok(withBots.body.results.find((x) => x.user === 'RoboRita').bot && !withBots.body.results.find((x) => x.user === 'Zed').bot);
+    assert.strictEqual(withBots.body.results.length, 4); assert.strictEqual(noBots.body.results.length, 2);
+    assert.strictEqual(withBots.body.you.pct, 66.7); assert.strictEqual(noBots.body.you.pct, 100);
+    assert.ok(withBots.body.results.find((x) => x.user === 'RoboRita').bot && withBots.body.results.find((x) => x.user === 'RoboWillie').bot && !withBots.body.results.find((x) => x.user === 'Zed').bot);
     const lbB = await call('GET', '/api/leaderboard'), lbN = await call('GET', '/api/leaderboard?bots=0');
     assert.ok(lbB.body.players.some((p) => p.user === 'RoboRita' && p.bot)); assert.ok(!lbN.body.players.some((p) => p.user === 'RoboRita'));
     assert.strictEqual((await call('GET', '/api/mini/leaders?bots=0')).body.players.some((p) => p.bot), false);

@@ -71,7 +71,7 @@ Cards are written suit then rank: `SA`, `HT`, `D4`, `C2`. Contracts are level th
 **Par** is the best score the declarer could get with all four hands face up and perfect play. Boards show it after you finish them
 (`board.par` in `/api/board/:id`, `par` on each row of `/api/player`).
 
-**Robots.** `RoboRita` and `RoboRandy` (plus any names in the optional `BOTS` variable, comma separated) are flagged `bot: true` in results.
+**Robots.** `RoboRita`, `RoboRandy` and `RoboWillie` (plus any names in the optional `BOTS` variable, comma separated) are flagged `bot: true` in results.
 Add `?bots=0` to any read call (or `"bots": false` in the body of `/api/result`) and matchpoints, percentages and rankings are worked
 out without them. The app stores each player's choice with their lesson profile.
 
