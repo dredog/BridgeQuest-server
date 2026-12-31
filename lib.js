@@ -111,6 +111,8 @@ const dayDate = (id) => new Date(Date.UTC(Math.floor(id / 10000), Math.floor(id 
 const dayId = (d) => d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
 function rangeBounds(range, n, today) {
   const t = dayDate(today);
+  if (range === 'yesterday') { const y = dayId(new Date(t.getTime() - 86400e3)); return [y, y]; }
+  if (range === 'day') { const d = parseInt(n, 10); return Number.isInteger(d) && d >= 20200101 && d <= today ? [d, d] : [today, today]; }
   if (range === 'week') { const back = (t.getUTCDay() + 6) % 7; return [dayId(new Date(t.getTime() - back * 86400e3)), today]; }
   if (range === 'month') return [Math.floor(today / 100) * 100 + 1, today];
   if (range === 'months') {

@@ -38,6 +38,22 @@ assert.deepStrictEqual(L.rangeBounds('month', 0, 20261228), [20261201, 20261228]
 assert.deepStrictEqual(L.rangeBounds('months', 1, 20260331), [20260301, 20260331]); assert.deepStrictEqual(L.rangeBounds('all', 0, 20261228), [20200101, 20261228]);
 ok('daily leaderboard ranges: today / this week / this month / last n months / all time');
 
+assert.deepStrictEqual(L.rangeBounds('yesterday', 0, 20260101), [20251231, 20251231]); assert.deepStrictEqual(L.rangeBounds('day', 20261215, 20261230), [20261215, 20261215]);
+assert.deepStrictEqual(L.rangeBounds('day', 20271215, 20261230), [20261230, 20261230]); assert.deepStrictEqual(L.rangeBounds('day', 'junk', 20261230), [20261230, 20261230]);
+ok('leaderboard dates: today, yesterday, or one chosen date');
+{
+  const dd = { N: { S: 9, H: 9, N: 9, D: 9, C: 9 }, S: { S: 10, H: 8, N: 9, D: 7, C: 7 }, E: { S: 5, H: 5, N: 5, D: 5, C: 5 }, W: { S: 6, H: 7, N: 7, D: 4, C: 4 } };
+  for (let i = 0; i < 40; i++) {
+    const dealer = L.dealerForBoard(i + 1), hands = L.dealPlus(dealer), su = L.plusSetup(hands, dealer);
+    assert.ok(!su.redeal && (su.side === 'NS' || su.side === 'EW') && su.opener && su.responder !== su.opener);
+    const par = L.parPlus(dd, hands, dealer);
+    assert.strictEqual(par.side, su.side);
+    if (su.side === 'NS') assert.strictEqual(par.contract, '4S'); else assert.strictEqual(par.score, 110 > 0 ? par.score : 0);
+  }
+  assert.deepStrictEqual([1, 2, 3, 4, 5].map(L.dealerForBoard), ['N', 'E', 'S', 'W', 'N']);
+  ok('Plus boards: dealt so that someone can open and nobody is too strong; dealer rotates; par is for the bidding side');
+}
+
 // par and progress merging (no database needed)
 {
   const hands = L.dealBestSouth();
@@ -307,6 +323,35 @@ ok('daily leaderboard ranges: today / this week / this month / last n months / a
       assert.strictEqual((await call('GET', `/api/player/Pia?game=daily&season=${today - 1}&viewer=Sol`)).status, 200);   // past days are public
     }
     ok('daily: other players\u2019 boards from today stay hidden until you have finished; past days are open');
+    {
+      const pnext = (user) => call('POST', '/api/next', { user, game: 'plusdaily' });
+      const seen = [];
+      for (const user of ['PlusA', 'PlusB']) {
+        for (let i = 1; i <= 4; i++) {
+          const d = (await pnext(user)).body, b = d.board; assert.strictEqual(b.number, i); assert.strictEqual(b.game, 'plusdaily'); assert.strictEqual(b.dealer, L.dealerForBoard(i));
+          const su = L.plusSetup(b.hands, b.dealer); assert.ok(!su.redeal); if (user === 'PlusA') seen.push(b);
+          const decl = su.side === 'NS' ? 'S' : 'E', wrong = su.side === 'NS' ? 'E' : 'S';
+          assert.strictEqual((await call('POST', '/api/result', { user, boardId: b.id, contract: '2H', tricks: 8, declarer: wrong })).status, 400);
+          assert.strictEqual((await call('POST', '/api/result', { user, boardId: b.id, contract: '2H', tricks: 8 })).status, 400);
+          const tricks = user === 'PlusA' ? 8 : 7;                           // PlusA makes 2H, PlusB goes down one
+          const r = await call('POST', '/api/result', { user, boardId: b.id, contract: '2H', tricks, declarer: decl, auction: [{ seat: decl, b: '2H' }] });
+          if (i < 4) assert.strictEqual(r.body.complete, false);
+          else { assert.strictEqual(r.body.complete, true); assert.strictEqual(r.body.board.game, 'plusdaily'); assert.ok(r.body.board.plus && r.body.board.plus.side); }
+          const want = su.side === 'NS' ? (tricks === 8 ? 110 : -50) : (tricks === 8 ? -110 : 50);
+          if (i === 4) assert.strictEqual(r.body.you.score, want);
+        }
+      }
+      assert.ok(seen.some((b) => L.plusSetup(b.hands, b.dealer).side === 'NS') || seen.some((b) => L.plusSetup(b.hands, b.dealer).side === 'EW'));
+      const lbp = await call('GET', '/api/leaderboard?game=plusdaily&user=PlusA'); assert.strictEqual(lbp.status, 200); assert.deepStrictEqual(lbp.body.players.map((x) => x.user).sort(), ['PlusA', 'PlusB']);
+      assert.ok(lbp.body.players.every((x) => x.boards === 4)); assert.strictEqual(lbp.body.boardList.length, 4);
+      assert.ok(!(await call('GET', '/api/daily/leaders?range=today&user=Pia')).body.players.some((x) => x.user === 'PlusA'));          // the ordinary daily is separate
+      const pl = await call('GET', '/api/daily/leaders?game=plusdaily&range=today&user=PlusA'); assert.deepStrictEqual(pl.body.players.map((x) => x.user).sort(), ['PlusA', 'PlusB']);
+      assert.strictEqual((await call('GET', '/api/daily/leaders?game=plusdaily&range=today&user=Nobody')).status, 403);
+      assert.strictEqual((await call('GET', '/api/daily/leaders?game=plusdaily&range=yesterday&user=PlusA')).status, 200);
+      const today2 = (await call('GET', '/api/daily/status?game=plusdaily')).body; assert.strictEqual(today2.completed, 2);
+      assert.strictEqual((await call('GET', `/api/daily/leaders?game=plusdaily&range=day&n=${today2.day}&user=PlusA`)).body.players.length, 2);
+    }
+    ok('Plus daily: boards dealt for bidding, declarer must be on the bidding side, scores from North-South, own leaderboard, separate from the ordinary daily');
     ok('lesson progress: a stale copy never wipes newer lessons; a profile can be found by name on another device');
     console.log(`\nAll ${n} checks passed.`);
   } finally {

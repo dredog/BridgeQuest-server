@@ -9,7 +9,7 @@ const L = require('./lib');
 
 const PORT = process.env.PORT || 3000;
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
-const GAMES = ['mini', 'bridge', 'xmas', 'daily'];      // 'bridge' is reserved for the full game later
+const GAMES = ['mini', 'bridge', 'xmas', 'daily', 'plusdaily'];      // 'bridge' is reserved for the full game later
 // 'xmas' = the pre-Christmas challenge: one fixed set of 8 random boards, the same for every player, always in order.
 // Nobody sees any results (not even their own) until they have finished all 8.  It keeps its own season (1) so the
 // teacher's /api/admin/reset for the ordinary duplicate game never touches it.
@@ -22,6 +22,11 @@ const XMAS_CLOSE_DEFAULT = process.env.XMAS_CLOSE || '2026-12-25T00:01:00-05:00'
 // Eastern date as a number (20261228), so the reset needs no clock job: tomorrow's first player simply asks for tomorrow's boards.
 // Like the xmas challenge, results stay hidden until you have finished all 4; once the day is over they are public.
 const DAILY_BOARDS = 4;
+// 'plusdaily' = the MiniBridge Plus Daily: the same 4-boards-a-day rules, but the contract comes from a bidding auction between ONE side
+// (the side that can open - see L.plusSetup).  Boards are dealt only when Plus can bid them, and the dealer rotates N, E, S, W.
+// Scores are always kept from North-South's point of view (a South player whose side is defending gets the defenders' points).
+const RANGES = ['today', 'yesterday', 'day', 'week', 'month', 'months', 'all'];     // date ranges the leaderboards understand ('day' = one chosen date, in n)
+const isDaily = (g) => g === 'daily' || g === 'plusdaily';
 
 // Robot players.  Their results are real results, but everyone can switch them off for their own comparisons (?bots=0 on the
 // read calls, bots:false in the body of /api/result): then matchpoints, percentages and rankings are worked out without them.
@@ -79,7 +84,7 @@ function createApp(pool, state = { problem: null }) {
   }
   const currentSeason = async () => +(await q(`SELECT value FROM meta WHERE key = 'season'`)).rows[0].value;
   async function seasonOf(req) {
-    if (req.query.game === 'daily') { const d = parseInt(req.query.season, 10); return Number.isInteger(d) && d > 20000101 ? d : L.etDay(Date.now()); }
+    if (isDaily(req.query.game)) { const d = parseInt(req.query.season, 10); return Number.isInteger(d) && d > 20000101 ? d : L.etDay(Date.now()); }
     if (req.query.game === 'xmas') { const q2 = parseInt(req.query.season, 10); return Number.isInteger(q2) && q2 > 0 ? q2 : xmasSeason(); }
     const s = parseInt(req.query.season, 10);
     return Number.isInteger(s) && s > 0 ? s : currentSeason();
@@ -112,13 +117,13 @@ function createApp(pool, state = { problem: null }) {
 
   /* everyone's finished results on a set of boards, with matchpoints worked out board by board */
   async function scored(where, params, opts) {
-    const rows = (await q(`SELECT p.board_id, p.user_key, p.username, p.contract, p.tricks, p.score, p.finished_at, b.number, b.game, b.season
+    const rows = (await q(`SELECT p.board_id, p.user_key, p.username, p.contract, p.tricks, p.score, p.finished_at, p.detail, b.number, b.game, b.season
       FROM plays p JOIN boards b ON b.id = p.board_id WHERE p.finished_at IS NOT NULL AND ${where}
-      AND (b.game NOT IN ('xmas', 'daily')
+      AND (b.game NOT IN ('xmas', 'daily', 'plusdaily')
         OR (b.game = 'xmas' AND p.user_key IN (SELECT x.user_key FROM plays x JOIN boards xb ON xb.id = x.board_id
           WHERE xb.game = 'xmas' AND xb.season = b.season AND x.finished_at IS NOT NULL GROUP BY x.user_key HAVING count(*) >= ${XMAS_BOARDS}))
-        OR (b.game = 'daily' AND p.user_key IN (SELECT x.user_key FROM plays x JOIN boards xb ON xb.id = x.board_id
-          WHERE xb.game = 'daily' AND xb.season = b.season AND x.finished_at IS NOT NULL GROUP BY x.user_key HAVING count(*) >= ${DAILY_BOARDS})))
+        OR (b.game IN ('daily', 'plusdaily') AND p.user_key IN (SELECT x.user_key FROM plays x JOIN boards xb ON xb.id = x.board_id
+          WHERE xb.game = b.game AND xb.season = b.season AND x.finished_at IS NOT NULL GROUP BY x.user_key HAVING count(*) >= ${DAILY_BOARDS})))
       ORDER BY p.finished_at`, params)).rows.filter((r) => !(opts && opts.noBots) || !isBot(r.user_key));
     const byBoard = new Map();
     for (const r of rows) { if (!byBoard.has(r.board_id)) byBoard.set(r.board_id, []); byBoard.get(r.board_id).push(r); }
@@ -126,12 +131,12 @@ function createApp(pool, state = { problem: null }) {
     for (const list of byBoard.values()) out.push(...L.matchpoint(list));
     return out;
   }
-  const resultOut = (r, me) => ({ bot: isBot(r.user_key), user: r.username, contract: r.contract, tricks: r.tricks, score: r.score, mp: r.mp, top: r.top, pct: r.pct, rank: r.rank, you: r.user_key === me });
+  const resultOut = (r, me) => ({ declarer: r.detail && r.detail.declarer ? r.detail.declarer : undefined, bot: isBot(r.user_key), user: r.username, contract: r.contract, tricks: r.tricks, score: r.score, mp: r.mp, top: r.top, pct: r.pct, rank: r.rank, you: r.user_key === me });
   // the par summary for a set of boards: Map(board id -> { contract, tricks, score, ... }); boards without a calculation are left out
   async function parMap(ids, hands) {
     const m = new Map(); if (!ids.length) return m;
-    for (const r of (await q(`SELECT p.board_id, p.dd, b.hands FROM board_par p JOIN boards b ON b.id = p.board_id WHERE p.board_id = ANY($1)`, [ids])).rows) {
-      const s = L.parSummary(r.dd, r.hands); if (s) m.set(r.board_id, s);
+    for (const r of (await q(`SELECT p.board_id, p.dd, b.hands, b.game, b.dealer FROM board_par p JOIN boards b ON b.id = p.board_id WHERE p.board_id = ANY($1)`, [ids])).rows) {
+      const s = r.game === 'plusdaily' ? L.parPlus(r.dd, r.hands, r.dealer) : L.parSummary(r.dd, r.hands); if (s) m.set(r.board_id, s);
     }
     return m;
   }
@@ -140,7 +145,8 @@ function createApp(pool, state = { problem: null }) {
     if (!b) return null;
     const rs = (await scored(`p.board_id = $1`, [boardId], opts)).sort((x, y) => y.score - x.score || new Date(x.finished_at) - new Date(y.finished_at));
     const mine = rs.find((r) => r.user_key === me);
-    return { board: Object.assign(boardOut(b, rs.length), { par: (await parMap([b.id])).get(b.id) || null }), results: rs.map((r) => resultOut(r, me)), you: mine ? resultOut(mine, me) : null };
+    const plus = b.game === 'plusdaily' ? L.plusSetup(b.hands, b.dealer) : null;
+    return { board: Object.assign(boardOut(b, rs.length), { par: (await parMap([b.id])).get(b.id) || null }, plus && !plus.redeal ? { plus } : {}), results: rs.map((r) => resultOut(r, me)), you: mine ? resultOut(mine, me) : null };
   }
   const metaGet = async (k) => ((await q(`SELECT value FROM meta WHERE key = $1`, [k])).rows[0] || {}).value;
   const xmasSeason = async () => +(await metaGet('xmas_season')) || 1;
@@ -149,11 +155,11 @@ function createApp(pool, state = { problem: null }) {
   const xmasFinished = async (key) => +(await q(`SELECT count(*) AS n FROM plays p JOIN boards b ON b.id = p.board_id
     WHERE b.game = 'xmas' AND b.season = $1 AND p.user_key = $2 AND p.finished_at IS NOT NULL`, [(await xmasSeason()), key])).rows[0].n;
   const dailyToday = () => L.etDay(Date.now());
-  const dailyFinished = async (key, season) => +(await q(`SELECT count(*) AS n FROM plays p JOIN boards b ON b.id = p.board_id
-    WHERE b.game = 'daily' AND b.season = $1 AND p.user_key = $2 AND p.finished_at IS NOT NULL`, [season, key])).rows[0].n;
+  const dailyFinished = async (key, season, game = 'daily') => +(await q(`SELECT count(*) AS n FROM plays p JOIN boards b ON b.id = p.board_id
+    WHERE b.game = $3 AND b.season = $1 AND p.user_key = $2 AND p.finished_at IS NOT NULL`, [season, key, game])).rows[0].n;
   async function playerView(u, game, season, opts) {
-    if (game === 'daily') {
-      const played = await dailyFinished(u.key, season);
+    if (isDaily(game)) {
+      const played = await dailyFinished(u.key, season, game);
       if (played < DAILY_BOARDS) return { user: u.name, game, season, complete: false, closed: season < dailyToday(), played, total: DAILY_BOARDS, summary: null, boards: [] };
     }
     if (game === 'xmas') {
@@ -165,7 +171,7 @@ function createApp(pool, state = { problem: null }) {
     const pars = await parMap(rows.map((r) => r.board_id));
     return {
       user: rows.length ? rows[0].username : u.name, game, season, summary: L.tally(rows),
-      ...(game === 'xmas' ? { complete: true, played: XMAS_BOARDS, total: XMAS_BOARDS } : game === 'daily' ? { complete: true, played: DAILY_BOARDS, total: DAILY_BOARDS } : {}),
+      ...(game === 'xmas' ? { complete: true, played: XMAS_BOARDS, total: XMAS_BOARDS } : isDaily(game) ? { complete: true, played: DAILY_BOARDS, total: DAILY_BOARDS } : {}),
       boards: rows.map((r) => ({ id: r.board_id, number: r.number, contract: r.contract, tricks: r.tricks, score: r.score, players: r.players, mp: r.mp, top: r.top, pct: r.pct, rank: r.rank, playedAt: r.finished_at, par: pars.get(r.board_id) || null })),
     };
   }
@@ -200,7 +206,7 @@ function createApp(pool, state = { problem: null }) {
     const u = await resolveUser(req.body && req.body.user); if (!u) return bad(res, NAME_HELP);
     const game = gameOf(req.body.game);
     if (game === 'xmas') { if (await xmasClosed()) return res.json({ closed: true, closesAt: await xmasCloseAt() }); return xmasNext(u, res); }
-    if (game === 'daily') return dailyNext(u, res);
+    if (isDaily(game)) return dailyNext(u, res, game);
     const season = await currentSeason();
     const count = async (id) => +(await q(`SELECT count(*) AS n FROM plays WHERE board_id = $1 AND finished_at IS NOT NULL`, [id])).rows[0].n;
     let b = (await q(`SELECT b.* FROM boards b JOIN plays p ON p.board_id = b.id
@@ -259,27 +265,28 @@ function createApp(pool, state = { problem: null }) {
   }
 
   /* Daily Challenge: make today's 4 boards (once), then hand each player the next one in order. */
-  async function dailyNext(u, res) {
+  async function dailyNext(u, res, game = 'daily') {
     const season = dailyToday();
-    const have = async () => +(await q(`SELECT count(*) AS n FROM boards WHERE game = 'daily' AND season = $1`, [season])).rows[0].n;
+    const have = async () => +(await q(`SELECT count(*) AS n FROM boards WHERE game = $2 AND season = $1`, [season, game])).rows[0].n;
     if ((await have()) < DAILY_BOARDS) {
       const client = await pool.connect();                 // one at a time, so two early birds don't both deal the day's set
       try {
         await client.query('BEGIN');
         await client.query('SELECT pg_advisory_xact_lock(7414)');
-        const n = +(await client.query(`SELECT count(*) AS n FROM boards WHERE game = 'daily' AND season = $1`, [season])).rows[0].n;
+        const n = +(await client.query(`SELECT count(*) AS n FROM boards WHERE game = $2 AND season = $1`, [season, game])).rows[0].n;
         for (let i = n + 1; i <= DAILY_BOARDS; i++) {
-          await client.query(`INSERT INTO boards (game, season, number, hands, source, created_by) VALUES ('daily', $1, $2, $3, 'random', $4)`,
-            [season, i, JSON.stringify(L.dealBestSouth()), u.name]);
+          const dealer = game === 'plusdaily' ? L.dealerForBoard(i) : 'S';
+          await client.query(`INSERT INTO boards (game, season, number, hands, dealer, source, created_by) VALUES ($6, $1, $2, $3, $5, 'random', $4)`,
+            [season, i, JSON.stringify(game === 'plusdaily' ? L.dealPlus(dealer) : L.dealBestSouth()), u.name, dealer, game]);
         }
         await client.query('COMMIT');
       } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
     }
-    const played = await dailyFinished(u.key, season);
+    const played = await dailyFinished(u.key, season, game);
     if (played >= DAILY_BOARDS) return res.json({ done: true, played, total: DAILY_BOARDS, season });
-    const b = (await q(`SELECT b.* FROM boards b WHERE b.game = 'daily' AND b.season = $1
+    const b = (await q(`SELECT b.* FROM boards b WHERE b.game = $3 AND b.season = $1
       AND NOT EXISTS (SELECT 1 FROM plays p WHERE p.board_id = b.id AND p.user_key = $2 AND p.finished_at IS NOT NULL)
-      ORDER BY b.number ASC LIMIT 1`, [season, u.key])).rows[0];
+      ORDER BY b.number ASC LIMIT 1`, [season, u.key, game])).rows[0];
     await q(`INSERT INTO plays (board_id, user_key, username) VALUES ($1, $2, $3) ON CONFLICT (board_id, user_key) DO NOTHING`, [b.id, u.key, u.name]);
     res.json({ board: boardOut(b, null), played, total: DAILY_BOARDS, resumed: false });
   }
@@ -292,11 +299,18 @@ function createApp(pool, state = { problem: null }) {
     if (!Number.isInteger(boardId)) return bad(res, 'boardId is missing.');
     if (!c) return bad(res, 'contract must look like 3N, 4S, 2C…');
     if (!Number.isInteger(tricks) || tricks < 0 || tricks > 13) return bad(res, 'tricks must be a number from 0 to 13.');
-    const b = (await q(`SELECT id, game, season FROM boards WHERE id = $1`, [boardId])).rows[0];
+    const b = (await q(`SELECT id, game, season, hands, dealer FROM boards WHERE id = $1`, [boardId])).rows[0];
     if (!b) return bad(res, 'That board does not exist.', 404);
     if (b.game === 'xmas' && (await xmasClosed())) return bad(res, 'The challenge has closed. The final standings are posted.', 403);
-    if (b.game === 'daily' && b.season < dailyToday()) return bad(res, 'That daily challenge ended at midnight. Come play today\u2019s boards!', 403);
-    const score = L.miniScore(c, tricks), contract = body.contract, detail = body.detail == null ? null : JSON.stringify(body.detail);
+    if (isDaily(b.game) && b.season < dailyToday()) return bad(res, 'That daily challenge ended at midnight. Come play today\u2019s boards!', 403);
+    let score = L.miniScore(c, tricks), detail = body.detail == null ? null : JSON.stringify(body.detail);
+    const contract = body.contract;
+    if (b.game === 'plusdaily') {           // the declarer must be on the side that had the auction; the score is kept from North-South's point of view
+      const setup = L.plusSetup(b.hands, b.dealer), d = String(body.declarer || '');
+      if (!L.SEATS.includes(d) || setup.redeal || (d === 'N' || d === 'S' ? 'NS' : 'EW') !== setup.side) return bad(res, 'The declarer must be on the side that had the auction for this board.');
+      if (setup.side === 'EW') score = -score;
+      detail = JSON.stringify({ declarer: d, side: setup.side, auction: Array.isArray(body.auction) ? body.auction.slice(0, 40) : null });
+    }
     await q(`INSERT INTO plays (board_id, user_key, username) VALUES ($1, $2, $3) ON CONFLICT (board_id, user_key) DO NOTHING`, [boardId, u.key, u.name]);
     const done = await q(`UPDATE plays SET finished_at = now(), contract = $3, tricks = $4, score = $5, detail = $6, username = $7
       WHERE board_id = $1 AND user_key = $2 AND finished_at IS NULL`, [boardId, u.key, contract, tricks, score, detail, u.name]);
@@ -304,13 +318,13 @@ function createApp(pool, state = { problem: null }) {
       const played = await xmasFinished(u.key);
       if (played < XMAS_BOARDS) return res.json({ saved: done.rowCount === 1, game: 'xmas', complete: false, played, total: XMAS_BOARDS });
     }
-    if (b.game === 'daily') {                         // the daily challenge also shows nothing until all 4 are finished
-      const played = await dailyFinished(u.key, b.season);
-      if (played < DAILY_BOARDS) return res.json({ saved: done.rowCount === 1, game: 'daily', complete: false, played, total: DAILY_BOARDS });
+    if (isDaily(b.game)) {                            // the daily challenge also shows nothing until all 4 are finished
+      const played = await dailyFinished(u.key, b.season, b.game);
+      if (played < DAILY_BOARDS) return res.json({ saved: done.rowCount === 1, game: b.game, complete: false, played, total: DAILY_BOARDS });
     }
     const view = await boardView(boardId, u.key, { noBots: noBotsOf(req) });
     const season = view.board.season, game = view.board.game;
-    res.json(Object.assign({ saved: done.rowCount === 1, summary: (await playerView(u, game, season, { noBots: noBotsOf(req) })).summary, ...(game === 'xmas' ? { complete: true, played: XMAS_BOARDS, total: XMAS_BOARDS } : game === 'daily' ? { complete: true, played: DAILY_BOARDS, total: DAILY_BOARDS } : {}) }, view));
+    res.json(Object.assign({ saved: done.rowCount === 1, summary: (await playerView(u, game, season, { noBots: noBotsOf(req) })).summary, ...(game === 'xmas' ? { complete: true, played: XMAS_BOARDS, total: XMAS_BOARDS } : isDaily(game) ? { complete: true, played: DAILY_BOARDS, total: DAILY_BOARDS } : {}) }, view));
   });
 
   /* Everyone's results on one board — only once you have played it yourself. */
@@ -322,8 +336,8 @@ function createApp(pool, state = { problem: null }) {
       if (!(await xmasClosed()) && (!u || (await xmasFinished(u.key)) < XMAS_BOARDS)) return bad(res, 'Finish all 8 boards of the challenge to see the results.', 403);
       return res.json(view);
     }
-    if (view.board.game === 'daily') {                // today's boards: only to finishers; once the day is over, to everyone
-      if (view.board.season >= dailyToday() && (!u || (await dailyFinished(u.key, view.board.season)) < DAILY_BOARDS)) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see the results.', 403);
+    if (isDaily(view.board.game)) {                   // today's boards: only to finishers; once the day is over, to everyone
+      if (view.board.season >= dailyToday() && (!u || (await dailyFinished(u.key, view.board.season, view.board.game)) < DAILY_BOARDS)) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see the results.', 403);
       return res.json(view);
     }
     if (!u) return bad(res, NAME_HELP);
@@ -337,9 +351,9 @@ function createApp(pool, state = { problem: null }) {
     const u = await resolveUser(req.params.user); if (!u) return bad(res, NAME_HELP);
     const game = gameOf(req.query.game), season = await seasonOf(req);
     // looking at someone ELSE's boards from today (?viewer=you): only once you have finished today's boards yourself
-    if (game === 'daily' && season >= dailyToday() && req.query.viewer) {
+    if (isDaily(game) && season >= dailyToday() && req.query.viewer) {
       const v = await resolveUser(req.query.viewer);
-      if (v && v.key !== u.key && (await dailyFinished(v.key, season)) < DAILY_BOARDS) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see other players\u2019 boards.', 403);
+      if (v && v.key !== u.key && (await dailyFinished(v.key, season, game)) < DAILY_BOARDS) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see other players\u2019 boards.', 403);
     }
     res.json(await playerView(u, game, season, { noBots: noBotsOf(req) }));
   });
@@ -353,9 +367,9 @@ function createApp(pool, state = { problem: null }) {
       const played = await xmasFinished(u.key);
       if (played < XMAS_BOARDS) return bad(res, 'Finish all 8 boards of the challenge to see the leaderboard.', 403);
     }
-    if (game === 'daily' && season >= dailyToday()) {         // today is still going: only people who have finished may look
+    if (isDaily(game) && season >= dailyToday()) {            // today is still going: only people who have finished may look
       const u = await resolveUser(req.query.user); if (!u) return bad(res, NAME_HELP);
-      if ((await dailyFinished(u.key, season)) < DAILY_BOARDS) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see the standings.', 403);
+      if ((await dailyFinished(u.key, season, game)) < DAILY_BOARDS) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see the standings.', 403);
     }
     const rows = await scored(`b.game = $1 AND b.season = $2`, [game, season], { noBots: noBotsOf(req) });
     const by = new Map();
@@ -367,8 +381,8 @@ function createApp(pool, state = { problem: null }) {
       out.closed = closed; out.closesAt = await xmasCloseAt();
       out.boardList = (await q(`SELECT id, number FROM boards WHERE game = 'xmas' AND season = $1 ORDER BY number`, [season])).rows;
     }
-    if (game === 'daily') {
-      out.closed = season < dailyToday(); out.boardList = (await q(`SELECT id, number FROM boards WHERE game = 'daily' AND season = $1 ORDER BY number`, [season])).rows;
+    if (isDaily(game)) {
+      out.closed = season < dailyToday(); out.boardList = (await q(`SELECT id, number FROM boards WHERE game = $2 AND season = $1 ORDER BY number`, [season, game])).rows;
     }
     res.json(out);
   });
@@ -388,7 +402,7 @@ function createApp(pool, state = { problem: null }) {
   /* Duplicate MiniBridge results for everyone, filterable by date.  A board's percentage is always worked out against everyone who
      played that board (whenever they played it); the date filter only picks which of a player's results to show and average. */
   async function miniRows(req) {
-    const now = Date.now(), today = L.etDay(now), range = ['today', 'week', 'month', 'months', 'all'].includes(req.query.range) ? req.query.range : 'all';
+    const now = Date.now(), today = L.etDay(now), range = RANGES.includes(req.query.range) ? req.query.range : 'all';
     const [from, to] = L.rangeBounds(range, req.query.n, today);
     const all = await scored(`b.game = 'mini'`, [], { noBots: noBotsOf(req) });
     const rows = all.map((r) => Object.assign({}, r, { day: L.etDay(new Date(r.finished_at).getTime()) })).filter((r) => r.day >= from && r.day <= to);
@@ -414,12 +428,12 @@ function createApp(pool, state = { problem: null }) {
   /* Daily results over time.  A "day result" is a player's average board percentage on one day (only days where they finished all 4
      boards and at least one other player did too).  Today's boards are only included when the person asking has finished today. */
   async function dailyRange(req) {
-    const now = Date.now(), today = L.etDay(now), range = ['today', 'week', 'month', 'months', 'all'].includes(req.query.range) ? req.query.range : 'week';
+    const now = Date.now(), today = L.etDay(now), range = RANGES.includes(req.query.range) ? req.query.range : 'week', game = isDaily(req.query.game) ? req.query.game : 'daily';
     const [from, to] = L.rangeBounds(range, req.query.n, today);
     const viewer = await resolveUser(req.query.viewer || req.query.user);
-    const viewerDone = !!viewer && (await dailyFinished(viewer.key, today)) >= DAILY_BOARDS;
+    const viewerDone = !!viewer && (await dailyFinished(viewer.key, today, game)) >= DAILY_BOARDS;
     const hi = to >= today && !viewerDone ? L.etPrevDay(now) : to;
-    const rows = from <= hi ? await scored(`b.game = 'daily' AND b.season BETWEEN $1 AND $2`, [from, hi], { noBots: noBotsOf(req) }) : [];
+    const rows = from <= hi ? await scored(`b.game = $3 AND b.season BETWEEN $1 AND $2`, [from, hi, game], { noBots: noBotsOf(req) }) : [];
     const days = new Map();                                   // day -> user_key -> { user, pcts[], mp, top }
     for (const r of rows) {
       if (!days.has(r.season)) days.set(r.season, new Map());
@@ -433,11 +447,11 @@ function createApp(pool, state = { problem: null }) {
       list.forEach((x) => { x.rank = list.filter((o) => o.pct > x.pct).length + 1; x.players = list.length; });
       if (list.length) byDay.set(day, list);
     }
-    return { range, from, to: hi, today, includesToday: hi >= today, viewerDone, byDay };
+    return { range, game, from, to: hi, today, includesToday: hi >= today, viewerDone, byDay };
   }
   app.get('/api/daily/leaders', async (req, res) => {
     const r = await dailyRange(req);
-    if (r.range === 'today' && !r.includesToday) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see the standings.', 403);
+    if (r.from >= r.today && !r.includesToday) return bad(res, 'Finish all 4 boards of today\u2019s challenge to see the standings.', 403);
     const by = new Map();
     for (const [day, list] of [...r.byDay.entries()].sort((a, b) => a[0] - b[0])) for (const x of list) {
       if (!by.has(x.key)) by.set(x.key, { user: x.user, bot: x.bot, days: [], mp: 0, top: 0 });
@@ -462,12 +476,12 @@ function createApp(pool, state = { problem: null }) {
 
   /* The Daily Challenge: today's id, when it resets, yesterday's id, and who has played today (names and counts only — no scores). */
   app.get('/api/daily/status', async (req, res) => {
-    const now = Date.now(), today = L.etDay(now);
+    const now = Date.now(), today = L.etDay(now), game = isDaily(req.query.game) ? req.query.game : 'daily';
     const rows = (await q(`SELECT p.user_key, max(p.username) AS username, count(p.finished_at) AS finished
-      FROM plays p JOIN boards b ON b.id = p.board_id WHERE b.game = 'daily' AND b.season = $1 GROUP BY p.user_key
-      ORDER BY count(p.finished_at) DESC, max(COALESCE(p.finished_at, p.started_at)) DESC`, [today])).rows;
+      FROM plays p JOIN boards b ON b.id = p.board_id WHERE b.game = $2 AND b.season = $1 GROUP BY p.user_key
+      ORDER BY count(p.finished_at) DESC, max(COALESCE(p.finished_at, p.started_at)) DESC`, [today, game])).rows;
     const entrants = rows.map((r) => ({ user: r.username, bot: isBot(r.user_key), finished: +r.finished }));
-    const y = L.etPrevDay(now), yb = +(await q(`SELECT count(*) AS n FROM boards WHERE game = 'daily' AND season = $1`, [y])).rows[0].n;
+    const y = L.etPrevDay(now), yb = +(await q(`SELECT count(*) AS n FROM boards WHERE game = $2 AND season = $1`, [y, game])).rows[0].n;
     res.json({ day: today, boards: DAILY_BOARDS, resetsAt: new Date(Math.round(L.nextEtMidnight(now) / 1000) * 1000).toISOString(), now: new Date(now).toISOString(),
       yesterday: yb ? y : null, total: entrants.length, completed: entrants.filter((e) => e.finished >= DAILY_BOARDS).length, entrants });
   });
@@ -580,14 +594,14 @@ function createApp(pool, state = { problem: null }) {
   // daily -> only today's boards (or { "season": 20261228 }); mini -> every duplicate board; xmas -> the current challenge.
   app.post('/api/admin/player/delete', admin, async (req, res) => {
     const b = req.body || {}, u = L.cleanUser(b.user); if (!u) return bad(res, 'user must be 1-20 letters and numbers.');
-    const game = gameOf(b.game), season = b.season ? parseInt(b.season, 10) : game === 'daily' ? dailyToday() : game === 'xmas' ? await xmasSeason() : null;
+    const game = gameOf(b.game), season = b.season ? parseInt(b.season, 10) : isDaily(game) ? dailyToday() : game === 'xmas' ? await xmasSeason() : null;
     const r = season === null ? await q(`DELETE FROM plays WHERE user_key = $1 AND board_id IN (SELECT id FROM boards WHERE game = $2)`, [u.key, game])
       : await q(`DELETE FROM plays WHERE user_key = $1 AND board_id IN (SELECT id FROM boards WHERE game = $2 AND season = $3)`, [u.key, game, season]);
     res.json({ user: u.name, game, season, resultsDeleted: r.rowCount });
   });
   // wipe TODAY's daily boards and results (for after you have tested it yourself)
   app.post('/api/admin/daily/reset', admin, async (req, res) => {
-    const r = await q(`DELETE FROM boards WHERE game = 'daily' AND season = $1`, [dailyToday()]);
+    const r = await q(`DELETE FROM boards WHERE game = $2 AND season = $1`, [dailyToday(), isDaily(req.body && req.body.game) ? req.body.game : 'daily']);
     res.json({ boardsDeleted: r.rowCount });
   });
   // start the NEXT challenge: a fresh set of 8 boards (dealt when the first player asks) that closes at the given time.
