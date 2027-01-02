@@ -161,10 +161,11 @@ function plusSetup(hands, dealer) {
   return { hcp: h, side, opener, responder: partnerOfSeat(opener) };
 }
 // a random deal that MiniBridge Plus can bid (nobody too strong, somebody can open), for this dealer
-function dealPlus(dealer, randInt = crypto.randomInt) {
+function dealPlus(dealer, randInt = crypto.randomInt, onlySide = null) {
   for (;;) {
     const d = shuffledDeck(randInt), hands = { N: sortHand(d.slice(0, 13)), E: sortHand(d.slice(13, 26)), S: sortHand(d.slice(26, 39)), W: sortHand(d.slice(39)) };
-    if (!plusSetup(hands, dealer).redeal) return hands;
+    const su = plusSetup(hands, dealer);
+    if (!su.redeal && (!onlySide || su.side === onlySide)) return hands;
   }
 }
 const dealerForBoard = (n) => SEATS[(n - 1) % 4];          // board 1 North, 2 East, 3 South, 4 West, then around again
@@ -182,7 +183,7 @@ function parPlus(dd, hands, dealer) {
       if (!best || score > best.score) best = { side: st.side, declarer: seat, contract: level + strain, level, strain, tricks: t[strain], score };
     }
   }
-  return best;
+  return best && Object.assign(best, { target: best.side === 'NS' ? best.score : -best.score });
 }
 
 /* "Par" for a MiniBridge board: the best score the declarer's side could get if all four hands were face up and everyone played
@@ -200,7 +201,57 @@ function parSummary(dd, hands) {
     const score = miniScore({ level, strain: st }, t[st]);
     if (!best || score > best.score) best = { level, strain: st, tricks: t[st], score };      // ties keep the lower, earlier one
   }
-  return Object.assign({ declarer, contract: best.level + best.strain, makes: t }, best);
+  return Object.assign({ declarer, contract: best.level + best.strain, makes: t, target: best.score }, best);
+}
+
+/* MiniBridge contract helper - a port of suggestContract() in the app (declarer and dummy together: longest fit, then notrump; level from HCP).
+   The server needs it for defense days, when the computer is declarer.  play/tests/server-plus-check.js compares it with the app on thousands of deals. */
+function suggestContract(h1, h2) {
+  const l1 = lens(h1), l2 = lens(h2), T = {}; for (const s of SUITS) T[s] = l1[s] + l2[s];
+  const p = hcp(h1) + hcp(h2);
+  const major = ['S', 'H'].filter((s) => T[s] >= 8).sort((a, b) => T[b] - T[a])[0], minor = ['D', 'C'].filter((s) => T[s] >= 8).sort((a, b) => T[b] - T[a])[0];
+  const nt = SUITS.every((s) => l1[s] >= 2) && SUITS.every((s) => l2[s] >= 2);
+  if (major) return { strain: major, level: p >= 33 ? 6 : p >= 25 ? 4 : p >= 23 ? 3 : 2, hcp: p };
+  if (minor && (!nt || p < 25) && !(p >= 25 && p < 28)) return { strain: minor, level: p >= 33 ? 6 : p >= 28 ? 5 : p >= 23 ? 3 : 2, hcp: p };
+  return { strain: 'N', level: p >= 33 ? 6 : p >= 25 ? 3 : p >= 23 ? 2 : 1, hcp: p };
+}
+/* DEFENSE DAYS: on Sundays and Wednesdays (from 3 January 2027) the Daily Challenge boards are played from the DEFENDERS' chair.  The player sits West
+   and makes the opening lead against the computer's contract (declarer = the strong North-South hand, contract from suggestContract).
+   A player's score is then the defenders' score (minus the declarer's), so higher is still better.  DEFENSE_DAYS (env, e.g. "0,3") is for tests. */
+const DEFENSE_FROM = 20270103;
+function isDefenseDay(season) {
+  if (!(season >= DEFENSE_FROM || process.env.DEFENSE_FROM_TEST)) return false;
+  const days = String(process.env.DEFENSE_DAYS || '0,3').split(',').map((x) => parseInt(x, 10));
+  return days.includes(dayDate(season).getUTCDay());
+}
+// par for a defense board, from the defenders' side: the declarer's best defended result (West leads) with the computer's contract
+function parDefense(dd, hands) {
+  if (!dd || !hands) return null;
+  const declarer = hcp(hands.N) > hcp(hands.S) ? 'N' : 'S', dummy = declarer === 'S' ? 'N' : 'S', t = dd[declarer];
+  if (!t) return null;
+  const c = suggestContract(hands[declarer], hands[dummy]); if (!Number.isInteger(t[c.strain])) return null;
+  const declScore = miniScore({ level: c.level, strain: c.strain }, t[c.strain]);
+  return { defense: true, declarer, contract: c.level + c.strain, level: c.level, strain: c.strain, tricks: t[c.strain], score: declScore, target: -declScore };
+}
+
+/* RATING: one number, 0-100, for how well a player does in the 4-board challenges.
+     - matchpoint percentage on each board (compared with everyone who played it)
+     - "par percentage" on each board: how close the score is to par (the best score with all cards face up):
+           100 when you match or beat par, and 100 x (1 - points below par / (|par| + 300)) otherwise, never below 0
+   rating = half of the average matchpoint % + half of the average par %.  (With no matchpoint comparison yet, par % alone.)
+   It is marked provisional until the player has 8 boards. */
+const RATING_MIN_BOARDS = 8;
+function parPct(score, target) {
+  if (!Number.isFinite(target) || !Number.isFinite(score)) return null;
+  const gap = Math.max(0, target - score);
+  return Math.round(Math.max(0, 1 - gap / (Math.abs(target) + 300)) * 1000) / 10;
+}
+function ratingOf(rows) {
+  const mp = rows.map((r) => r.pct).filter((x) => x !== null && x !== undefined), pp = rows.map((r) => parPct(r.score, r.target)).filter((x) => x !== null);
+  const avg = (a) => (a.length ? Math.round((a.reduce((x, y) => x + y, 0) / a.length) * 10) / 10 : null);
+  const mpPct = avg(mp), parAvg = avg(pp);
+  const rating = mpPct !== null && parAvg !== null ? Math.round((mpPct * 0.5 + parAvg * 0.5) * 10) / 10 : parAvg !== null ? parAvg : mpPct;
+  return { rating, boards: rows.length, mpPct, parPct: parAvg, provisional: rows.length < RATING_MIN_BOARDS };
 }
 function checkDD(dd) {
   const ok = (r) => r && STRAINS.every((s) => Number.isInteger(r[s]) && r[s] >= 0 && r[s] <= 13);
@@ -231,4 +282,4 @@ function cleanUser(name) {
   return USER_RE.test(s) ? { name: s, key: s.toLowerCase() } : null;
 }
 
-module.exports = { parPlus, plusSetup, dealPlus, dealerForBoard, openingBid, parSummary, checkDD, mergeLesson, mergeResults, bigger, SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay, rangeBounds, dayDate, dayId, mean };
+module.exports = { suggestContract, isDefenseDay, parDefense, parPct, ratingOf, RATING_MIN_BOARDS, DEFENSE_FROM, parPlus, plusSetup, dealPlus, dealerForBoard, openingBid, parSummary, checkDD, mergeLesson, mergeResults, bigger, SUITS, RANKS, SEATS, hcp, sortHand, shuffledDeck, dealBestSouth, checkDeal, parseContract, miniScore, matchpoint, tally, cleanUser, xmasIsClosed, avgPct, etDay, nextEtMidnight, etPrevDay, rangeBounds, dayDate, dayId, mean };

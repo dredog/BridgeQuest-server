@@ -79,6 +79,16 @@ out without them. The app stores each player's choice with their lesson profile.
 (best result per lesson wins, histories are joined). `GET /api/progress/by-name/Mia` finds every record saved under a name, so a new
 phone can fetch it.
 
+**Ratings.** `GET /api/rating/:user` and `GET /api/ratings` (add `?viewer=name`, and `&bots=0` to leave the robot out): one number, 0-100, for
+the 4-board challenges = half the average matchpoint % + half the average *par %* (100 at or above par, less the further below; see `ratingOf` in
+lib.js). Provisional until 8 boards. Today's boards only count for someone who has finished that challenge today.
+
+**Defense days.** On Sundays and Wednesdays (from 3 Jan 2027) the Daily Challenge boards are defended, not declared: the app turns the deal so the
+player (West) makes the opening lead against the computer's contract (`suggestContract` in lib.js). Scores are the defenders' scores (minus the
+declarer's), par is the defenders' par, and `/api/next` marks those boards `defense: true`. `DEFENSE_DAYS` ("0,3") is only for tests.
+
+**MiniBridge Plus Daily** (`game=plusdaily`) only deals boards where North-South have the auction, so the player is on the declaring side.
+
 Example reset from a terminal:
 
     curl -X POST https://<your-domain>/api/admin/reset -H "X-Admin-Key: yourword"

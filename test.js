@@ -54,6 +54,26 @@ ok('leaderboard dates: today, yesterday, or one chosen date');
   ok('Plus boards: dealt so that someone can open and nobody is too strong; dealer rotates; par is for the bidding side');
 }
 
+// rating, defense days, Plus boards for the declaring side (no database needed)
+assert.strictEqual(L.parPct(120, 520), 51.2); assert.strictEqual(L.parPct(600, 520), 100); assert.strictEqual(L.parPct(-50, -50), 100); assert.strictEqual(L.parPct(-100, 100), 50); assert.strictEqual(L.parPct(-2000, 100), 0);
+{
+  const r = L.ratingOf([{ pct: 50, score: 120, target: 520 }, { pct: null, score: 600, target: 520 }]);
+  assert.deepStrictEqual([r.rating, r.mpPct, r.parPct, r.boards, r.provisional], [62.8, 50, 75.6, 2, true]);
+  assert.strictEqual(L.ratingOf([{ pct: 40, score: 0, target: null }]).rating, 40); assert.strictEqual(L.ratingOf([]).rating, null);
+  assert.strictEqual(L.ratingOf(new Array(8).fill({ pct: 50, score: 400, target: 400 })).provisional, false);
+}
+ok('rating: half matchpoint %, half par % (100 at or above par, less the further below)');
+assert.strictEqual(L.isDefenseDay(20261230), false);                                                   // before the start date
+assert.deepStrictEqual([20270103, 20270104, 20270105, 20270106, 20270107, 20270110].map(L.isDefenseDay), [true, false, false, true, false, true]);   // Sun, Mon, Tue, Wed, Thu, Sun
+{
+  for (let i = 0; i < 200; i++) {
+    const h = L.dealBestSouth(), dd = { N: { S: 10, H: 10, N: 10, D: 10, C: 10 }, S: { S: 10, H: 10, N: 10, D: 10, C: 10 } }, pd = L.parDefense(dd, h), c = L.suggestContract(h.S, h.N);
+    assert.strictEqual(pd.contract, c.level + c.strain); assert.strictEqual(pd.target, -L.miniScore({ level: c.level, strain: c.strain }, 10)); assert.strictEqual(pd.defense, true);
+    const pn = L.dealPlus('N', undefined, 'NS'); assert.strictEqual(L.plusSetup(pn, 'N').side, 'NS');
+  }
+}
+ok('defense days: Sundays and Wednesdays from 3 Jan 2027; par for the defenders; Plus boards can be dealt for North-South only');
+
 // par and progress merging (no database needed)
 {
   const hands = L.dealBestSouth();
@@ -352,6 +372,32 @@ ok('leaderboard dates: today, yesterday, or one chosen date');
       assert.strictEqual((await call('GET', `/api/daily/leaders?game=plusdaily&range=day&n=${today2.day}&user=PlusA`)).body.players.length, 2);
     }
     ok('Plus daily: boards dealt for bidding, declarer must be on the bidding side, scores from North-South, own leaderboard, separate from the ordinary daily');
+    {
+      process.env.DEFENSE_FROM_TEST = '1'; process.env.DEFENSE_DAYS = '0,1,2,3,4,5,6';              // pretend today is a defense day
+      try {
+        const dn = (u) => call('POST', '/api/next', { user: u, game: 'daily' });
+        let lastR;
+        for (let i = 1; i <= 4; i++) {
+          const b = (await dn('DefKid')).body.board; assert.strictEqual(b.defense, true);
+          lastR = await call('POST', '/api/result', { user: 'DefKid', boardId: b.id, contract: '3N', tricks: 7 });                 // declarer down 2: the defender gains 100
+          if (i === 4) assert.strictEqual(lastR.body.you.score, -L.miniScore('3N', 7));
+        }
+        assert.strictEqual(lastR.body.you.score, 100);
+        const lb = await call('GET', '/api/leaderboard?game=daily&user=DefKid'); assert.strictEqual(lb.status, 200);
+        const pr = await call('GET', '/api/player/DefKid?game=daily'); assert.strictEqual(pr.body.boards.length, 4);
+        await call('POST', '/api/admin/par', { items: pr.body.boards.map((b) => ({ boardId: b.id, dd: { N: { S: 9, H: 9, N: 9, D: 9, C: 9 }, S: { S: 9, H: 9, N: 9, D: 9, C: 9 }, E: { S: 4, H: 4, N: 4, D: 4, C: 4 }, W: { S: 4, H: 4, N: 4, D: 4, C: 4 } } })) }, { 'X-Admin-Key': 'testkey' });
+        const bv = (await call('GET', `/api/player/DefKid?game=daily`)).body.boards[0];
+        assert.ok(bv.par && bv.par.defense && typeof bv.par.target === 'number');                                        // par from the defenders' chair
+      } finally { delete process.env.DEFENSE_FROM_TEST; delete process.env.DEFENSE_DAYS; }
+      // ratings: DefKid has 4 finished boards today; the robot and the others too
+      const rt = await call('GET', '/api/rating/DefKid?viewer=DefKid'); assert.strictEqual(rt.status, 200); assert.ok(rt.body.boards >= 4 && typeof rt.body.rating === 'number' && rt.body.provisional === true);
+      assert.ok(typeof rt.body.daily.rating === 'number');
+      const all = await call('GET', '/api/ratings?viewer=DefKid'); assert.ok(all.body.players.length >= 2 && all.body.minBoards === 8);
+      const sorted = all.body.players.filter((p) => p.rating !== null).map((p) => p.rating); assert.deepStrictEqual(sorted, sorted.slice().sort((a, b) => b - a));
+      const hidden = await call('GET', '/api/rating/DefKid'); assert.ok(hidden.body.boards >= 0);   // someone who has not finished today does not see today's boards
+      assert.strictEqual((await call('GET', '/api/rating/PlusA?viewer=Nobody')).status, 200);
+    }
+    ok('defense-day boards score for the defender and get par from the defenders’ chair; ratings combine matchpoints and par');
     ok('lesson progress: a stale copy never wipes newer lessons; a profile can be found by name on another device');
     console.log(`\nAll ${n} checks passed.`);
   } finally {

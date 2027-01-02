@@ -102,7 +102,7 @@ function createApp(pool, state = { problem: null }) {
     FROM boards b WHERE b.game = $1 AND b.season = $2
       AND NOT EXISTS (SELECT 1 FROM plays p WHERE p.board_id = b.id AND p.user_key = $3)
     ORDER BY n ASC, b.number ASC LIMIT 1`;
-  const boardOut = (b, plays) => ({ id: b.id, number: b.number, game: b.game, season: b.season, hands: b.hands, dealer: b.dealer, plays });
+  const boardOut = (b, plays) => Object.assign({ id: b.id, number: b.number, game: b.game, season: b.season, hands: b.hands, dealer: b.dealer, plays }, b.game === 'daily' && L.isDefenseDay(b.season) ? { defense: true } : {});
 
   async function newBoard(game, season, hands, source, createdBy) {
     for (let attempt = 0; attempt < 5; attempt++) {       // two players can ask for a new board at the same moment
@@ -135,8 +135,8 @@ function createApp(pool, state = { problem: null }) {
   // the par summary for a set of boards: Map(board id -> { contract, tricks, score, ... }); boards without a calculation are left out
   async function parMap(ids, hands) {
     const m = new Map(); if (!ids.length) return m;
-    for (const r of (await q(`SELECT p.board_id, p.dd, b.hands, b.game, b.dealer FROM board_par p JOIN boards b ON b.id = p.board_id WHERE p.board_id = ANY($1)`, [ids])).rows) {
-      const s = r.game === 'plusdaily' ? L.parPlus(r.dd, r.hands, r.dealer) : L.parSummary(r.dd, r.hands); if (s) m.set(r.board_id, s);
+    for (const r of (await q(`SELECT p.board_id, p.dd, b.hands, b.game, b.dealer, b.season FROM board_par p JOIN boards b ON b.id = p.board_id WHERE p.board_id = ANY($1)`, [ids])).rows) {
+      const s = r.game === 'plusdaily' ? L.parPlus(r.dd, r.hands, r.dealer) : r.game === 'daily' && L.isDefenseDay(r.season) ? L.parDefense(r.dd, r.hands) : L.parSummary(r.dd, r.hands); if (s) m.set(r.board_id, s);
     }
     return m;
   }
@@ -275,9 +275,9 @@ function createApp(pool, state = { problem: null }) {
         await client.query('SELECT pg_advisory_xact_lock(7414)');
         const n = +(await client.query(`SELECT count(*) AS n FROM boards WHERE game = $2 AND season = $1`, [season, game])).rows[0].n;
         for (let i = n + 1; i <= DAILY_BOARDS; i++) {
-          const dealer = game === 'plusdaily' ? L.dealerForBoard(i) : 'S';
+          const dealer = game === 'plusdaily' ? L.dealerForBoard(i) : 'S';          // Plus boards: North-South always have the auction (the player declares, for now)
           await client.query(`INSERT INTO boards (game, season, number, hands, dealer, source, created_by) VALUES ($6, $1, $2, $3, $5, 'random', $4)`,
-            [season, i, JSON.stringify(game === 'plusdaily' ? L.dealPlus(dealer) : L.dealBestSouth()), u.name, dealer, game]);
+            [season, i, JSON.stringify(game === 'plusdaily' ? L.dealPlus(dealer, undefined, 'NS') : L.dealBestSouth()), u.name, dealer, game]);
         }
         await client.query('COMMIT');
       } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; } finally { client.release(); }
@@ -304,12 +304,13 @@ function createApp(pool, state = { problem: null }) {
     if (b.game === 'xmas' && (await xmasClosed())) return bad(res, 'The challenge has closed. The final standings are posted.', 403);
     if (isDaily(b.game) && b.season < dailyToday()) return bad(res, 'That daily challenge ended at midnight. Come play today\u2019s boards!', 403);
     let score = L.miniScore(c, tricks), detail = body.detail == null ? null : JSON.stringify(body.detail);
+    if (b.game === 'daily' && L.isDefenseDay(b.season)) score = -score;          // a defense-day board: the player defended, so the declarer's loss is the player's gain
     const contract = body.contract;
     if (b.game === 'plusdaily') {           // the declarer must be on the side that had the auction; the score is kept from North-South's point of view
       const setup = L.plusSetup(b.hands, b.dealer), d = String(body.declarer || '');
       if (!L.SEATS.includes(d) || setup.redeal || (d === 'N' || d === 'S' ? 'NS' : 'EW') !== setup.side) return bad(res, 'The declarer must be on the side that had the auction for this board.');
       if (setup.side === 'EW') score = -score;
-      detail = JSON.stringify({ declarer: d, side: setup.side, auction: Array.isArray(body.auction) ? body.auction.slice(0, 40) : null });
+      detail = JSON.stringify({ declarer: d, side: setup.side, auction: Array.isArray(body.auction) ? body.auction.slice(0, 40) : null, undo: body.detail && body.detail.undo ? body.detail.undo : null });
     }
     await q(`INSERT INTO plays (board_id, user_key, username) VALUES ($1, $2, $3) ON CONFLICT (board_id, user_key) DO NOTHING`, [boardId, u.key, u.name]);
     const done = await q(`UPDATE plays SET finished_at = now(), contract = $3, tricks = $4, score = $5, detail = $6, username = $7
@@ -482,8 +483,36 @@ function createApp(pool, state = { problem: null }) {
       ORDER BY count(p.finished_at) DESC, max(COALESCE(p.finished_at, p.started_at)) DESC`, [today, game])).rows;
     const entrants = rows.map((r) => ({ user: r.username, bot: isBot(r.user_key), finished: +r.finished }));
     const y = L.etPrevDay(now), yb = +(await q(`SELECT count(*) AS n FROM boards WHERE game = $2 AND season = $1`, [y, game])).rows[0].n;
-    res.json({ day: today, boards: DAILY_BOARDS, resetsAt: new Date(Math.round(L.nextEtMidnight(now) / 1000) * 1000).toISOString(), now: new Date(now).toISOString(),
+    res.json({ defense: game === 'daily' && L.isDefenseDay(today), day: today, boards: DAILY_BOARDS, resetsAt: new Date(Math.round(L.nextEtMidnight(now) / 1000) * 1000).toISOString(), now: new Date(now).toISOString(),
       yesterday: yb ? y : null, total: entrants.length, completed: entrants.filter((e) => e.finished >= DAILY_BOARDS).length, entrants });
+  });
+
+  /* Ratings (see L.ratingOf for the formula): every finished board of the 4-board challenges (Daily and Plus Daily) counts, with the matchpoint
+     percentage worked out the same way as everywhere else.  Today's boards only count for someone who has finished that challenge today, so nobody's
+     live results leak.  ?bots=0 leaves the robot out of the matchpoints. */
+  async function ratingData(req) {
+    const today = dailyToday(), viewer = await resolveUser(req.query.viewer || req.query.user), done = {};
+    for (const g of ['daily', 'plusdaily']) done[g] = !!viewer && (await dailyFinished(viewer.key, today, g)) >= DAILY_BOARDS;
+    const all = await scored(`b.game IN ('daily', 'plusdaily')`, [], { noBots: noBotsOf(req) });
+    const rows = all.filter((r) => r.season < today || done[r.game]);
+    const pars = await parMap([...new Set(rows.map((r) => r.board_id))]), by = new Map();
+    for (const r of rows) {
+      if (!by.has(r.user_key)) by.set(r.user_key, { user: r.username, key: r.user_key, rows: [] });
+      const e = by.get(r.user_key); e.user = r.username;
+      const par = pars.get(r.board_id); e.rows.push({ pct: r.pct, score: r.score, target: par ? par.target : null, game: r.game });
+    }
+    return by;
+  }
+  const ratingOut = (e) => Object.assign({ user: e.user, bot: isBot(e.key) }, L.ratingOf(e.rows), { daily: L.ratingOf(e.rows.filter((x) => x.game === 'daily')), plusdaily: L.ratingOf(e.rows.filter((x) => x.game === 'plusdaily')) });
+  app.get('/api/rating/:user', async (req, res) => {
+    const u = await resolveUser(req.params.user); if (!u) return bad(res, NAME_HELP);
+    const e = (await ratingData(req)).get(u.key);
+    res.json(e ? ratingOut(e) : Object.assign({ user: u.name, bot: isBot(u.key) }, L.ratingOf([]), { daily: L.ratingOf([]), plusdaily: L.ratingOf([]) }));
+  });
+  app.get('/api/ratings', async (req, res) => {
+    const players = [...(await ratingData(req)).values()].map(ratingOut)
+      .sort((a, b) => (b.rating === null ? -1 : b.rating) - (a.rating === null ? -1 : a.rating) || b.boards - a.boards || a.user.localeCompare(b.user));
+    res.json({ minBoards: L.RATING_MIN_BOARDS, players });
   });
 
   /* The challenge clock: open or closed, when it closes, and which round this is. */
